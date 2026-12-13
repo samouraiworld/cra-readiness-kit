@@ -37,6 +37,7 @@ def _valid_sbom() -> dict[str, Any]:
                 "name": "example-app",
                 "version": "1.0.0",
                 "purl": "pkg:pypi/example-app@1.0.0",
+                "licenses": [{"license": {"id": "MIT"}}],
             }
         },
         "components": [
@@ -493,3 +494,98 @@ def test_isolated_python_mode_immune_to_cwd_json_hijack(tmp_path: Path) -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_deep_hardening_null_root_license_cdx16_openvex_purl_and_rfc9116(tmp_path: Path) -> None:
+    cat = SpdxCatalog.load_default()
+    pol = _permissive_policy()
+
+    # 1. JSON null SBOM / policy / VEX must fail closed (never exit 0)
+    null_sbom = tmp_path / "null_sbom.json"
+    pol_p = tmp_path / "pol.json"
+    null_vex = tmp_path / "null_vex.json"
+    null_sbom.write_text("null", encoding="utf-8")
+    pol_p.write_text(json.dumps(pol), encoding="utf-8")
+    null_vex.write_text("null", encoding="utf-8")
+    assert main(["--sbom", str(null_sbom), "--policy", str(pol_p)]) == 2
+
+    valid_sbom_p = tmp_path / "valid_sbom.json"
+    valid_sbom_p.write_text(json.dumps(_valid_sbom()), encoding="utf-8")
+    assert main(["--sbom", str(valid_sbom_p), "--policy", str(pol_p), "--vex", str(null_vex)]) == 5
+
+    # 2. Root metadata.component license policy is enforced (denied license rejected)
+    sbom_root_gpl = _valid_sbom()
+    sbom_root_gpl["metadata"]["component"]["licenses"] = [{"license": {"id": "GPL-3.0-only"}}]
+    rep_root = ValidationReport()
+    validate_sbom_and_licenses(
+        sbom_root_gpl, policy=pol, catalog=cat, fail_on_unlicensed=True, now=NOW, report=rep_root
+    )
+    assert rep_root.exit_code() == 4
+
+    # 3. CycloneDX 1.6 accepts cryptographic-asset; 1.5 rejects it
+    sbom_crypto16 = _valid_sbom()
+    sbom_crypto16["components"].append(
+        {"type": "cryptographic-asset", "bom-ref": "crypto-1", "name": "ed25519-key"}
+    )
+    r16 = ValidationReport()
+    validate_sbom_and_licenses(
+        sbom_crypto16, policy=pol, catalog=cat, fail_on_unlicensed=False, now=NOW, report=r16
+    )
+    assert r16.sbom_schema_valid is True
+    sbom_crypto15 = json.loads(json.dumps(sbom_crypto16))
+    sbom_crypto15["specVersion"] = "1.5"
+    r15 = ValidationReport()
+    validate_sbom_and_licenses(
+        sbom_crypto15, policy=pol, catalog=cat, fail_on_unlicensed=False, now=NOW, report=r15
+    )
+    assert r15.sbom_schema_valid is False
+
+    # 4. PURL qualifier canonical re-encoding prevents delimiter collision + PEP 503 PyPI norm
+    p_a = parse_purl("pkg:pypi/My.Pkg__Name@1.0?a=1%26b%3D2")
+    p_b = parse_purl("pkg:pypi/my-pkg-name@1.0?a=1&b=2")
+    assert p_a is not None and p_b is not None
+    assert p_a.unversioned == p_b.unversioned == "pkg:pypi/my-pkg-name"
+    assert p_a.canonical != p_b.canonical
+
+    # 5. Empty OpenVEX statements[] is rejected
+    empty_vex = {
+        "@context": "https://openvex.dev/ns/v0.2.0",
+        "@id": "https://example.org/vex/empty",
+        "author": "Security Team",
+        "timestamp": "2026-12-13T00:00:00Z",
+        "version": 1,
+        "statements": [],
+    }
+    rv = ValidationReport()
+    validate_openvex(
+        empty_vex,
+        sbom_index=SbomIdentityIndex(set(), set(), set(), set()),
+        orphan_mode="fail",
+        report=rv,
+    )
+    assert rv.exit_code() == 5
+
+    # 6. RFC 9116 rejects duplicate Preferred-Languages, HTTP Policy, and bare CR via CLI
+    bad_sec = tmp_path / "bad_security.txt"
+    bad_sec.write_bytes(
+        b"Contact: https://example.org/sec\r"
+        b"Expires: 2027-06-01T00:00:00Z\n"
+        b"Preferred-Languages: en\n"
+        b"Preferred-Languages: fr\n"
+        b"Policy: http://example.org/policy\n"
+    )
+    assert (
+        main(
+            [
+                "--sbom",
+                str(valid_sbom_p),
+                "--policy",
+                str(pol_p),
+                "--security-txt",
+                str(bad_sec),
+                "--now",
+                "2026-12-13T12:00:00Z",
+            ]
+        )
+        == 6
+    )
