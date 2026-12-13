@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use or build upon this work, please cite it using the metadata below."
+title: "CRA Readiness Kit"
+type: software
+version: "0.1.0-draft"
+date-released: "2026-12-13"
+license: MIT
+authors:
+  - name: "Samouraï Coop"
+    website: "https://samourai.coop"
+abstract: "Reusable CI workflows, CycloneDX 1.6 SBOM and OpenVEX verification action, SPDX license policy gate, and coordinated vulnerability disclosure kit for EU Cyber Resilience Act readiness."
+keywords:
+  - "cra"
+  - "cyber-resilience-act"
+  - "sbom"
+  - "cyclonedx"
+  - "openvex"
+  - "supply-chain-security"
+  - "digital-commons"

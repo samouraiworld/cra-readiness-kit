@@ -1,0 +1,33 @@
+# CRA Readiness Kit
+
+Reusable GitHub Actions workflows, CycloneDX 1.6 SBOM and OpenVEX verification composite action, SPDX license policy gate, and coordinated vulnerability disclosure templates for European Cyber Resilience Act (CRA) readiness.
+
+Initial contribution by **Samouraï Coop**, engineered to complement existing CVE and workflow scanners (such as Trivy and Zizmor in `suitenumerique/ci`) without duplication.
+
+## Problem Statement
+
+Under the EU Cyber Resilience Act (Regulation (EU) 2024/2847), vulnerability reporting obligations took effect on 11 September 2026 and full compliance obligations take effect on 11 December 2027. Many European open-source workspace repositories already run vulnerability scanners, yet lack automated CI gates for:
+
+- Producing and validating non-empty, structurally compliant **CycloneDX 1.6** SBOMs.
+- Enforcing an explicit **SPDX license allowlist** before release to prevent accidental copyleft or non-OSI contamination.
+- Validating machine-readable **OpenVEX** exploitability statements alongside SBOM artifacts.
+- Maintaining standardized RFC 9116 `security.txt` and coordinated vulnerability disclosure playbooks.
+
+## What This Repository Provides
+
+- **[Specification (`spec/v0.1.md`)](./spec/v0.1.md)**: exact composite action interface (`actions/cra-sbom-vex`), reusable workflow contract (`.github/workflows/_cra-readiness.yml`), validation rules, and CRA traceability matrix.
+- **[Implementation Plan (`PLAN.md`)](./PLAN.md)**: milestone plan for the validator scripts, GitHub composite action, reusable workflow, CRA disclosure templates, and local automated `bats` + `pytest` suite.
+
+## Quickstart
+
+```bash
+make help
+make verify
+```
+
+## Licensing & Governance
+
+- Workflows, actions, scripts, and templates: [MIT License](./LICENSE).
+- Specification documents under `spec/`: [CC-BY-4.0](./LICENSE-SPEC).
+- Contributions follow the [Developer Certificate of Origin](./CONTRIBUTING.md).
+- Security disclosures follow [SECURITY.md](./SECURITY.md).
