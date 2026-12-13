@@ -9,7 +9,7 @@ Initial contribution by **Samouraï Coop**, engineered to complement existing CV
 Under the EU Cyber Resilience Act (Regulation (EU) 2024/2847), vulnerability reporting obligations took effect on 11 September 2026 and full compliance obligations take effect on 11 December 2027. Many European open-source workspace repositories already run vulnerability scanners, yet lack automated CI gates for:
 
 - Producing and validating non-empty, structurally compliant **CycloneDX 1.6** SBOMs.
-- Enforcing an explicit **SPDX license allowlist** before release to prevent accidental copyleft or non-OSI contamination.
+- Enforcing an explicit **SPDX license allowlist** before release to prevent accidental strong-copyleft or non-OSI contamination (the `default-permissive` preset allows standard permissive licenses plus file-scoped weak-copyleft `MPL-2.0`; customize or remove `MPL-2.0` for strict permissive-only policies).
 - Validating machine-readable **OpenVEX** exploitability statements alongside SBOM artifacts.
 - Maintaining standardized RFC 9116 `security.txt` and coordinated vulnerability disclosure playbooks.
 

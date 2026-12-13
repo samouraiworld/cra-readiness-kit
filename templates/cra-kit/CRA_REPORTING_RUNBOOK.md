@@ -13,11 +13,11 @@ This internal operational runbook separates statutory EU Cyber Resilience Act (R
 When legal counsel classifies the organization as an **Open-Source Software Steward** (and NOT a Manufacturer for the product in question):
 
 - **Designated Owner:** Security Steward Lead (`steward-security@example.org`) + Legal Counsel.
-- **Trigger & Qualification Criteria:**
-  1. Confirm the organization is **directly involved** in the development of the affected open-source software intended for commercial activities.
-  2. Confirm awareness of an **actively exploited vulnerability** contained in that open-source software, OR a **severe incident** having an impact on the security of the open-source software (as defined under Article 24(3)).
+- **Trigger & Qualification Criteria (CRA Article 24(3)):**
+  1. For an **actively exploited vulnerability** in open-source software intended for commercial activities: confirm the steward is **involved in the development** of that open-source software.
+  2. For a **severe incident** having an impact on the security of the open-source software: confirm it impacts **information systems provided by the open-source software steward for the development** of that software (per Article 24(3)).
   3. Record awareness timestamp in UTC and cross-check affected release tags against the archived CycloneDX SBOM and OpenVEX history.
-- **Escalation & Notification Pathway (Article 24(3) -> Article 14(1)–(3) mutatis mutandis):**
+- **Escalation & Notification Pathway (Article 24(3) -> Article 14(1), (3), and (8) mutatis mutandis):**
   1. Immediately notify the Steward Security Lead and Legal Counsel to verify Article 24(3) applicability.
   2. Follow the ENISA Single Reporting Platform timeline below (24h early warning / 72h notification / final report) scoped to the steward's direct knowledge and involvement.
   3. Coordinate remediation and public disclosure with downstream commercial manufacturers via `SECURITY.md` CVD channels without exposing unpatched exploit details prematurely.
@@ -33,6 +33,6 @@ Submitted via the ENISA Single Reporting Platform upon awareness of an **activel
 | Final Report (Actively Exploited Vulnerability) | Within 14 days after a corrective or mitigating measure is available | Vulnerability details, root cause, and remediation |
 | Final Report (Severe Incident) | Within 1 month after the 72-hour notification | Full severity assessment, root cause, and applied mitigations |
 
-## 4. Release Archival (Article 13 — 10-Year Retention)
+## 4. Release Archival (Article 13(13) — 10-Year or Support-Period Retention)
 
-Ephemeral CI artifacts are NOT compliant technical documentation. Attach the validated CycloneDX SBOM, OpenVEX document, and release summary to every immutable release tag and archive according to your 10-year technical documentation retention procedure.
+Ephemeral CI artifacts are NOT compliant technical documentation. Attach the validated CycloneDX SBOM, OpenVEX document, and release summary to every immutable release tag and archive them for **at least 10 years after the product is placed on the market or for the duration of the support period, whichever is longer** (CRA Article 13(13)).

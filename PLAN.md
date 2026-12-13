@@ -1,7 +1,7 @@
 # Implementation Plan — `cra-readiness-kit`
 
 Status: Spec Hardened — Ready for Milestone M1  
-Target Stack: Python 3.12+ stdlib policy validator + pinned CycloneDX JSON Schema validator, Bash + `bats` for action tests, GitHub Actions YAML with **mandatory** `actionlint` and `zizmor` CI gates.
+Target Stack: Python 3.12+ zero-dependency stdlib structural & policy validator, Bash + `bats` for action tests, GitHub Actions YAML with **mandatory** `actionlint` and `zizmor` CI gates.
 
 ## Repository Layout (Target)
 
@@ -15,8 +15,7 @@ cra-readiness-kit/
 │   │   ├── validate_cra_bundle.py        # Zero-dep stdlib policy/SPDX/OpenVEX/RFC9116 engine
 │   │   └── spdx_parser.py                # Recursive-descent SPDX 2.2/3.0 parser (+ > WITH > AND > OR)
 │   ├── data/
-│   │   ├── spdx-licenses.json            # Vendored pinned SPDX license & exception IDs
-│   │   └── cyclonedx-1.6.schema.json     # Vendored pinned official CycloneDX 1.6 JSON Schema
+│   │   └── spdx-licenses.json            # Vendored pinned SPDX 3.25.0 license & exception IDs
 │   └── policies/
 │       ├── default-permissive.json       # MIT/Apache-2.0/BSD/ISC allowlist
 │       └── default-copyleft-ok.json      # Includes AGPL/GPL/MPL/LGPL for copyleft repos

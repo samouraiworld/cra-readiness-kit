@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 # Ensure bundled sibling module import works even under `python3 -I` isolated mode
 # without ever putting the caller's working directory on sys.path.
@@ -30,7 +30,7 @@ from spdx_parser import (  # noqa: E402
 UTC = timezone.utc  # noqa: UP017 (Python 3.10+ runner compatibility)
 
 SUPPORTED_CDX_VERSIONS = {"1.5", "1.6"}
-VALID_CDX_COMPONENT_TYPES = {
+VALID_CDX_15_COMPONENT_TYPES = {
     "application",
     "framework",
     "library",
@@ -44,6 +44,8 @@ VALID_CDX_COMPONENT_TYPES = {
     "machine-learning-model",
     "data",
 }
+VALID_CDX_COMPONENT_TYPES = VALID_CDX_15_COMPONENT_TYPES | {"cryptographic-asset"}
+_LOAD_ERROR = object()
 VALID_OPENVEX_CONTEXTS = {"https://openvex.dev/ns/v0.2.0"}
 VALID_OPENVEX_STATUSES = {"not_affected", "affected", "fixed", "under_investigation"}
 VALID_OPENVEX_JUSTIFICATIONS = {
@@ -252,7 +254,7 @@ def parse_purl(raw_purl: str) -> ParsedPurl | None:
         name = name.lower()
         namespace_segs = [seg.lower() for seg in namespace_segs]
     if ptype == "pypi":
-        name = name.replace("_", "-")
+        name = re.sub(r"[-_.]+", "-", name)
 
     base_path = "/".join([*namespace_segs, name])
     unversioned = f"pkg:{ptype}/{base_path}"
@@ -263,7 +265,7 @@ def parse_purl(raw_purl: str) -> ParsedPurl | None:
     if has_version:
         canonical = f"{canonical}@{version}"
     if qualifiers:
-        q_str = "&".join(f"{k}={v}" for k, v in qualifiers)
+        q_str = "&".join(f"{k}={quote(v, safe='')}" for k, v in qualifiers)
         canonical = f"{canonical}?{q_str}"
     if subpath:
         canonical = f"{canonical}#{subpath}"
@@ -608,16 +610,47 @@ def validate_sbom_and_licenses(
             )
         )
 
-    if sbom.get("dependencies") is not None and not isinstance(sbom.get("dependencies"), list):
-        report.add(
-            Finding(
-                "SBOM_SCHEMA_INVALID",
-                "error",
-                "sbom_schema",
-                "CycloneDX 'dependencies' must be an array.",
-                2,
+    deps = sbom.get("dependencies")
+    if deps is not None:
+        if not isinstance(deps, list):
+            report.add(
+                Finding(
+                    "SBOM_SCHEMA_INVALID",
+                    "error",
+                    "sbom_schema",
+                    "CycloneDX 'dependencies' must be an array.",
+                    2,
+                )
             )
-        )
+        else:
+            for idx, dep in enumerate(deps):
+                if (
+                    not isinstance(dep, dict)
+                    or not isinstance(dep.get("ref"), str)
+                    or not dep["ref"]
+                ):
+                    report.add(
+                        Finding(
+                            "SBOM_SCHEMA_INVALID",
+                            "error",
+                            "sbom_schema",
+                            f"CycloneDX dependencies[{idx}] requires non-empty string 'ref'.",
+                            2,
+                        )
+                    )
+                elif dep.get("dependsOn") is not None and (
+                    not isinstance(dep["dependsOn"], list)
+                    or not all(isinstance(d, str) and d for d in dep["dependsOn"])
+                ):
+                    report.add(
+                        Finding(
+                            "SBOM_SCHEMA_INVALID",
+                            "error",
+                            "sbom_schema",
+                            f"CycloneDX dependencies[{idx}].dependsOn must contain strings.",
+                            2,
+                        )
+                    )
 
     product_exact: set[str] = set()
     product_unversioned: set[str] = set()
@@ -775,21 +808,40 @@ def validate_sbom_and_licenses(
     denied_spdx = set(policy.get("denied_spdx", []))
     active_exceptions = _validate_policy_exceptions(policy, catalog=catalog, now=now, report=report)
 
-    for comp in all_components:
-        cname = comp.get("name")
-        ctype = comp.get("type")
-        if not isinstance(cname, str) or not cname.strip():
+    valid_component_types = (
+        VALID_CDX_COMPONENT_TYPES if spec_ver == "1.6" else VALID_CDX_15_COMPONENT_TYPES
+    )
+    if root_comp is not None:
+        r_type_check = root_comp.get("type")
+        if r_type_check == "cryptographic-asset" and spec_ver != "1.6":
             report.add(
                 Finding(
                     "SBOM_SCHEMA_INVALID",
                     "error",
                     "sbom_schema",
-                    "Component missing required non-empty 'name'.",
+                    "metadata.component type 'cryptographic-asset' requires CycloneDX 1.6.",
                     2,
                 )
             )
+    evaluated_components: list[tuple[dict[str, Any], bool]] = (
+        [(root_comp, True)] if root_comp is not None else []
+    ) + [(c, False) for c in all_components]
+    for comp, is_root in evaluated_components:
+        cname = comp.get("name")
+        ctype = comp.get("type")
+        if not isinstance(cname, str) or not cname.strip():
+            if not is_root:
+                report.add(
+                    Finding(
+                        "SBOM_SCHEMA_INVALID",
+                        "error",
+                        "sbom_schema",
+                        "Component missing required non-empty 'name'.",
+                        2,
+                    )
+                )
             cname = "<unnamed>"
-        if not isinstance(ctype, str) or ctype not in VALID_CDX_COMPONENT_TYPES:
+        if not is_root and (not isinstance(ctype, str) or ctype not in valid_component_types):
             report.add(
                 Finding(
                     "SBOM_SCHEMA_INVALID",
@@ -799,25 +851,47 @@ def validate_sbom_and_licenses(
                     2,
                 )
             )
+        comp_hashes = comp.get("hashes")
+        if comp_hashes is not None and (
+            not isinstance(comp_hashes, list)
+            or not all(
+                isinstance(h, dict)
+                and isinstance(h.get("alg"), str)
+                and h["alg"].strip()
+                and isinstance(h.get("content"), str)
+                and h["content"].strip()
+                for h in comp_hashes
+            )
+        ):
+            report.add(
+                Finding(
+                    "SBOM_SCHEMA_INVALID",
+                    "error",
+                    "sbom_schema",
+                    f"Component {cname!r} has malformed 'hashes' entries.",
+                    2,
+                )
+            )
 
         raw_purl = comp.get("purl")
         parsed_purl: ParsedPurl | None = None
         if isinstance(raw_purl, str) and raw_purl.strip():
             parsed_purl = parse_purl(raw_purl)
             if parsed_purl is None:
-                report.add(
-                    Finding(
-                        "SBOM_INVALID_PURL",
-                        "error",
-                        "sbom_policy",
-                        f"Component {cname!r} has invalid PURL: {raw_purl!r}.",
-                        3,
+                if not is_root:
+                    report.add(
+                        Finding(
+                            "SBOM_INVALID_PURL",
+                            "error",
+                            "sbom_policy",
+                            f"Component {cname!r} has invalid PURL: {raw_purl!r}.",
+                            3,
+                        )
                     )
-                )
-            else:
+            elif not is_root:
                 component_exact.add(parsed_purl.canonical)
                 component_unversioned.add(parsed_purl.unversioned)
-        elif raw_purl is not None:
+        elif raw_purl is not None and not is_root:
             report.add(
                 Finding(
                     "SBOM_SCHEMA_INVALID",
@@ -827,7 +901,7 @@ def validate_sbom_and_licenses(
                     2,
                 )
             )
-        elif ctype == "library":
+        elif ctype == "library" and not is_root:
             report.add(
                 Finding(
                     "SBOM_MISSING_LIBRARY_PURL",
@@ -1175,8 +1249,16 @@ def validate_openvex(
         doc_products = None
 
     statements = vex.get("statements")
-    if not isinstance(statements, list):
-        report.add(Finding("VEX_INVALID", "error", "openvex", "OpenVEX missing statements[].", 5))
+    if not isinstance(statements, list) or len(statements) == 0:
+        report.add(
+            Finding(
+                "VEX_INVALID",
+                "error",
+                "openvex",
+                "OpenVEX requires a non-empty statements[] array.",
+                5,
+            )
+        )
         return
 
     report.vex_statements = len(statements)
@@ -1446,6 +1528,7 @@ def validate_security_txt(raw_text: str, *, now: datetime, report: ValidationRep
 
     contacts: list[str] = []
     expires_vals: list[str] = []
+    preferred_lang_count = 0
 
     for lineno, raw_line in enumerate(body_lines, start=1):
         line = raw_line.strip()
@@ -1481,6 +1564,30 @@ def validate_security_txt(raw_text: str, *, now: datetime, report: ValidationRep
                 contacts.append(field_val)
         elif field_name == "expires":
             expires_vals.append(field_val)
+        elif field_name == "preferred-languages":
+            preferred_lang_count += 1
+            if preferred_lang_count > 1:
+                report.add(
+                    Finding(
+                        "SECURITY_TXT_INVALID",
+                        "error",
+                        "security_txt",
+                        f"Line {lineno}: RFC 9116 forbids multiple Preferred-Languages fields.",
+                        6,
+                    )
+                )
+        elif field_name in ("canonical", "policy", "encryption", "acknowledgments", "hiring"):
+            parsed_uri = urlparse(field_val)
+            if parsed_uri.scheme.lower() != "https" or not parsed_uri.netloc:
+                report.add(
+                    Finding(
+                        "SECURITY_TXT_INVALID",
+                        "error",
+                        "security_txt",
+                        f"Line {lineno}: {key.strip()} URI must use https:// per RFC 9116.",
+                        6,
+                    )
+                )
 
     if not contacts:
         report.add(
@@ -1604,12 +1711,12 @@ def _load_json_safe(
         raw = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as err:
         report.add(Finding(code, "error", category, f"Failed to read {label}: {err}", exit_code))
-        return None
+        return _LOAD_ERROR
     try:
         return json.loads(raw)
     except json.JSONDecodeError as err:
         report.add(Finding(code, "error", category, f"Malformed JSON in {label}: {err}", exit_code))
-        return None
+        return _LOAD_ERROR
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1656,16 +1763,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     sbom_index = SbomIdentityIndex(set(), set(), set(), set())
-    if sbom_data is not None and isinstance(policy_data, dict):
-        sbom_index = validate_sbom_and_licenses(
-            sbom_data,
-            policy=policy_data,
-            catalog=catalog,
-            fail_on_unlicensed=args.fail_on_unlicensed,
-            now=now,
-            report=report,
-        )
-    elif policy_data is not None and not isinstance(policy_data, dict):
+    if policy_data is not _LOAD_ERROR and not isinstance(policy_data, dict):
         report.add(
             Finding(
                 "POLICY_EXCEPTION_INVALID",
@@ -1674,6 +1772,25 @@ def main(argv: list[str] | None = None) -> int:
                 "License policy file must be a JSON object.",
                 4,
             )
+        )
+    if sbom_data is not _LOAD_ERROR and not isinstance(sbom_data, dict):
+        report.add(
+            Finding(
+                "SBOM_SCHEMA_INVALID",
+                "error",
+                "sbom_schema",
+                "CycloneDX SBOM root must be a JSON object.",
+                2,
+            )
+        )
+    elif sbom_data is not _LOAD_ERROR and isinstance(policy_data, dict):
+        sbom_index = validate_sbom_and_licenses(
+            sbom_data,
+            policy=policy_data,
+            catalog=catalog,
+            fail_on_unlicensed=args.fail_on_unlicensed,
+            now=now,
+            report=report,
         )
 
     if args.vex:
@@ -1685,7 +1802,7 @@ def main(argv: list[str] | None = None) -> int:
             label="OpenVEX file",
             report=report,
         )
-        if vex_data is not None:
+        if vex_data is not _LOAD_ERROR:
             validate_openvex(
                 vex_data,
                 sbom_index=sbom_index,
@@ -1695,7 +1812,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.security_txt:
         try:
-            sec_text = Path(args.security_txt).read_text(encoding="utf-8")
+            with Path(args.security_txt).open("r", encoding="utf-8", newline="") as handle:
+                sec_text = handle.read()
         except (OSError, UnicodeDecodeError) as err:
             report.add(
                 Finding(

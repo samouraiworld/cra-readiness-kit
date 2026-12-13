@@ -31,6 +31,11 @@ on:
         required: false
         default: ""
         type: string
+      vex-orphan-mode:
+        description: How to handle OpenVEX statements referencing products absent from the SBOM (fail or warn).
+        required: false
+        default: fail
+        type: string
       security-txt-path:
         description: Optional path to RFC 9116 security.txt file inside the caller repository.
         required: false
@@ -54,6 +59,7 @@ jobs:
         env:
           INPUT_KIT_REF: ${{ inputs.kit-ref }}
           INPUT_POLICY_PRESET: ${{ inputs.policy-preset }}
+          INPUT_VEX_ORPHAN_MODE: ${{ inputs.vex-orphan-mode }}
         run: |
           set -euo pipefail
           if [[ ! "$INPUT_KIT_REF" =~ ^[0-9a-f]{40}$ ]]; then
@@ -65,6 +71,13 @@ jobs:
             *)
               echo "::error::Unsupported policy-preset '$INPUT_POLICY_PRESET'."
               exit 4
+              ;;
+          esac
+          case "$INPUT_VEX_ORPHAN_MODE" in
+            fail|warn) ;;
+            *)
+              echo "::error::Unsupported vex-orphan-mode '$INPUT_VEX_ORPHAN_MODE' (expected fail or warn)."
+              exit 5
               ;;
           esac
 
@@ -95,6 +108,7 @@ jobs:
           INPUT_SBOM_PATH: ${{ inputs.sbom-path }}
           INPUT_POLICY_PRESET: ${{ inputs.policy-preset }}
           INPUT_VEX_PATH: ${{ inputs.vex-path }}
+          INPUT_VEX_ORPHAN_MODE: ${{ inputs.vex-orphan-mode }}
           INPUT_SECURITY_TXT_PATH: ${{ inputs.security-txt-path }}
           INPUT_FAIL_ON_UNLICENSED: ${{ inputs.fail-on-unlicensed }}
         run: |
@@ -118,7 +132,7 @@ jobs:
             --json-out "$JSON_FILE"
           )
           if [ -n "$INPUT_VEX_PATH" ]; then
-            ARGS+=(--vex "caller-repo/${INPUT_VEX_PATH}")
+            ARGS+=(--vex "caller-repo/${INPUT_VEX_PATH}" --vex-orphan-mode "$INPUT_VEX_ORPHAN_MODE")
           fi
           if [ -n "$INPUT_SECURITY_TXT_PATH" ]; then
             ARGS+=(--security-txt "caller-repo/${INPUT_SECURITY_TXT_PATH}")
