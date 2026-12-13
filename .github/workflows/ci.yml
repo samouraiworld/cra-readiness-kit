@@ -31,6 +31,12 @@ jobs:
           python3 formal/verify_policy.py
           pytest -q
           python3 scripts/mutation_check.py
+          ECO_TMP="$(mktemp -d "${RUNNER_TEMP:-/tmp}/cra-eco.XXXXXX")"
+          trap 'rm -rf "$ECO_TMP"' EXIT
+          python3 -I actions/cra-sbom-vex/scripts/ecosystem_sbom.py --ecosystem rust --source examples/rust-crate --out "$ECO_TMP/rust.cdx.json"
+          python3 -I actions/cra-sbom-vex/scripts/validate_cra_bundle.py --sbom "$ECO_TMP/rust.cdx.json" --policy actions/cra-sbom-vex/policies/default-permissive.json
+          python3 -I actions/cra-sbom-vex/scripts/ecosystem_sbom.py --ecosystem go --source examples/go-module --out "$ECO_TMP/go.cdx.json" --root-license MIT
+          python3 -I actions/cra-sbom-vex/scripts/validate_cra_bundle.py --sbom "$ECO_TMP/go.cdx.json" --policy actions/cra-sbom-vex/policies/default-permissive.json
 
   workflow-security:
     runs-on: ubuntu-24.04

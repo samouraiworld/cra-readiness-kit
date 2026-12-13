@@ -1,0 +1,423 @@
+"""Zero-dependency CycloneDX 1.6 SBOM generators for Rust (Cargo.lock) and Go (go.mod/go.sum).
+
+Emits deterministic CycloneDX 1.6 JSON directly compatible with ``validate_cra_bundle.py``
+without requiring external binary toolchains at validation time. For Rust workspaces, also
+produces a static supply-chain property summary of ``unsafe`` blocks, ``extern`` FFI
+boundaries, and ``build.rs`` scripts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+import tomllib
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+UTC = timezone.utc  # noqa: UP017
+
+_RUST_UNSAFE_RE = re.compile(r"\bunsafe\s*(?:\{|fn\b|impl\b|trait\b|extern\b)")
+_RUST_EXTERN_RE = re.compile(r'\bextern\s+(?:(?:"[^"]*")?\s*)?(?:\{|fn\b)')
+_GO_MODULE_RE = re.compile(r"^module\s+(\S+)\s*$")
+_GO_REQUIRE_SINGLE_RE = re.compile(r"^require\s+(\S+)\s+(\S+)(.*)$")
+_GO_REQUIRE_ENTRY_RE = re.compile(r"^(\S+)\s+(\S+)(.*)$")
+
+
+@dataclass(frozen=True)
+class RustSafetyAudit:
+    """Static count of unsafe blocks, extern FFI declarations, and build scripts."""
+
+    rs_files_scanned: int
+    unsafe_occurrences: int
+    extern_ffi_occurrences: int
+    build_rs_files: tuple[str, ...]
+
+
+def _strip_rust_comments_and_strings(source: str, *, keep_abi_strings: bool = False) -> str:
+    """Strip Rust line/nested-block comments and normal/raw string literals cleanly."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and source[i] != "\n":
+                i += 1
+        elif ch == "/" and nxt == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if source[i : i + 2] == "/*":
+                    depth += 1
+                    i += 2
+                elif source[i : i + 2] == "*/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            out.append(" ")
+        elif (ch == "r" or (ch == "b" and nxt == "r")) and (
+            (ch == "r" and i + 1 < n and source[i + 1] in {'"', "#"})
+            or (ch == "b" and i + 2 < n and source[i + 2] in {'"', "#"})
+        ):
+            start = i + (2 if ch == "b" else 1)
+            j = start
+            while j < n and source[j] == "#":
+                j += 1
+            if j < n and source[j] == '"':
+                hashes = j - start
+                closing = '"' + ("#" * hashes)
+                end_idx = source.find(closing, j + 1)
+                i = n if end_idx == -1 else end_idx + len(closing)
+                out.append('""')
+            else:
+                out.append(ch)
+                i += 1
+        elif ch == '"':
+            start_q = i
+            i += 1
+            while i < n:
+                if source[i] == "\\":
+                    i += 2
+                elif source[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            if keep_abi_strings and re.search(r"\bextern\s+$", "".join(out[-16:])):
+                out.append(source[start_q:i])
+            else:
+                out.append('""')
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def audit_rust_unsafe_and_ffi(source_dir: Path) -> RustSafetyAudit:
+    """Scan non-symlink .rs files under source_dir (excluding target/) for unsafe/FFI markers."""
+    rs_files = 0
+    unsafe_count = 0
+    extern_count = 0
+    build_scripts: list[str] = []
+
+    for path in sorted(source_dir.rglob("*.rs")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        rel = path.relative_to(source_dir)
+        if "target" in rel.parts or ".git" in rel.parts:
+            continue
+        rs_files += 1
+        if path.name == "build.rs":
+            build_scripts.append(rel.as_posix())
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        cleaned_ffi = _strip_rust_comments_and_strings(raw, keep_abi_strings=True)
+        extern_count += len(_RUST_EXTERN_RE.findall(cleaned_ffi))
+        unsafe_count += len(_RUST_UNSAFE_RE.findall(cleaned_ffi))
+
+    return RustSafetyAudit(
+        rs_files_scanned=rs_files,
+        unsafe_occurrences=unsafe_count,
+        extern_ffi_occurrences=extern_count,
+        build_rs_files=tuple(build_scripts),
+    )
+
+
+def _deterministic_serial_uuid(seed: str) -> str:
+    d = hashlib.sha256(seed.encode("utf-8")).hexdigest()
+    return f"urn:uuid:{d[0:8]}-{d[8:12]}-4{d[13:16]}-a{d[17:20]}-{d[20:32]}"
+
+
+def _cargo_purl(name: str, version: str) -> str:
+    return f"pkg:cargo/{quote(name.lower(), safe='-_.')}@{quote(version, safe='+-_.')}"
+
+
+def _golang_purl(module_path: str, version: str) -> str:
+    parts = [quote(seg, safe="-_.") for seg in module_path.split("/") if seg]
+    return f"pkg:golang/{'/'.join(parts)}@{quote(version, safe='+-_.')}"
+
+
+def _parse_cargo_dep_ref(dep_spec: str) -> tuple[str, str | None]:
+    """Parse Cargo.lock dependency string: 'name' or 'name version' or 'name version (source)'."""
+    tokens = dep_spec.split()
+    if len(tokens) >= 2:
+        return tokens[0], tokens[1]
+    return tokens[0], None
+
+
+def generate_cargo_cyclonedx(
+    source_dir: Path,
+    *,
+    timestamp: str | None = None,
+    default_dependency_license: str | None = None,
+) -> dict[str, Any]:
+    """Generate a CycloneDX 1.6 SBOM from Cargo.toml + Cargo.lock with Rust safety properties."""
+    cargo_toml_path = source_dir / "Cargo.toml"
+    cargo_lock_path = source_dir / "Cargo.lock"
+    if not cargo_toml_path.is_file() or cargo_toml_path.is_symlink():
+        raise FileNotFoundError(f"Missing regular Cargo.toml under {source_dir}")
+    if not cargo_lock_path.is_file() or cargo_lock_path.is_symlink():
+        raise FileNotFoundError(f"Missing regular Cargo.lock under {source_dir}")
+
+    manifest = tomllib.loads(cargo_toml_path.read_text(encoding="utf-8"))
+    lock = tomllib.loads(cargo_lock_path.read_text(encoding="utf-8"))
+
+    ws_pkg = manifest.get("workspace", {}).get("package") or {}
+    pkg_section = manifest.get("package") or ws_pkg or {}
+
+    def _resolve_workspace_field(key: str, default: str | None = None) -> str | None:
+        val = pkg_section.get(key)
+        if isinstance(val, dict) and val.get("workspace") is True:
+            val = ws_pkg.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        return default
+
+    root_name = _resolve_workspace_field("name", source_dir.name) or source_dir.name
+    root_version = _resolve_workspace_field("version", "0.0.0") or "0.0.0"
+    root_license = _resolve_workspace_field("license", None)
+    root_purl = _cargo_purl(root_name, root_version)
+
+    packages = lock.get("package", [])
+    if not isinstance(packages, list):
+        raise ValueError("Cargo.lock [[package]] must be an array.")
+
+    by_name: dict[str, list[tuple[str, str]]] = {}
+    for pkg in packages:
+        if not isinstance(pkg, dict):
+            continue
+        pname = str(pkg.get("name", ""))
+        pver = str(pkg.get("version", ""))
+        if pname and pver:
+            by_name.setdefault(pname, []).append((pver, _cargo_purl(pname, pver)))
+
+    components: list[dict[str, Any]] = []
+    dependencies: list[dict[str, Any]] = []
+    root_seen = False
+
+    for pkg in packages:
+        if not isinstance(pkg, dict):
+            continue
+        pname = str(pkg.get("name", ""))
+        pver = str(pkg.get("version", ""))
+        if not pname or not pver:
+            continue
+        purl = _cargo_purl(pname, pver)
+        dep_refs: list[str] = []
+        raw_deps = pkg.get("dependencies", [])
+        if isinstance(raw_deps, list):
+            for raw_dep in raw_deps:
+                if not isinstance(raw_dep, str):
+                    continue
+                dname, dver = _parse_cargo_dep_ref(raw_dep)
+                candidates = by_name.get(dname, [])
+                if dver is not None:
+                    matched = [ref for ver, ref in candidates if ver == dver]
+                    if matched:
+                        dep_refs.append(matched[0])
+                elif len(candidates) == 1:
+                    dep_refs.append(candidates[0][1])
+
+        dependencies.append({"ref": purl, "dependsOn": sorted(set(dep_refs))})
+
+        if pname == root_name and pver == root_version:
+            root_seen = True
+            continue
+
+        comp: dict[str, Any] = {
+            "type": "library",
+            "bom-ref": purl,
+            "name": pname,
+            "version": pver,
+            "purl": purl,
+        }
+        checksum = pkg.get("checksum")
+        if isinstance(checksum, str) and re.fullmatch(r"[0-9a-fA-F]{64}", checksum):
+            comp["hashes"] = [{"alg": "SHA-256", "content": checksum.lower()}]
+        if default_dependency_license:
+            comp["licenses"] = [{"expression": default_dependency_license}]
+        components.append(comp)
+
+    if not root_seen:
+        dependencies.insert(0, {"ref": root_purl, "dependsOn": []})
+
+    rust_audit = audit_rust_unsafe_and_ffi(source_dir)
+    root_comp: dict[str, Any] = {
+        "type": "library" if (source_dir / "src" / "lib.rs").is_file() else "application",
+        "bom-ref": root_purl,
+        "name": root_name,
+        "version": root_version,
+        "purl": root_purl,
+        "properties": [
+            {"name": "cra:ecosystem", "value": "rust"},
+            {"name": "cra:rust:rs-files-scanned", "value": str(rust_audit.rs_files_scanned)},
+            {"name": "cra:rust:unsafe-occurrences", "value": str(rust_audit.unsafe_occurrences)},
+            {
+                "name": "cra:rust:extern-ffi-occurrences",
+                "value": str(rust_audit.extern_ffi_occurrences),
+            },
+            {
+                "name": "cra:rust:has-build-rs",
+                "value": str(bool(rust_audit.build_rs_files)).lower(),
+            },
+        ],
+    }
+    if isinstance(root_license, str) and root_license.strip():
+        root_comp["licenses"] = [{"expression": root_license.strip()}]
+
+    ts = timestamp or datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "serialNumber": _deterministic_serial_uuid(f"rust:{root_purl}:{len(components)}"),
+        "version": 1,
+        "metadata": {
+            "timestamp": ts,
+            "component": root_comp,
+        },
+        "components": sorted(components, key=lambda c: str(c["bom-ref"])),
+        "dependencies": sorted(dependencies, key=lambda d: str(d["ref"])),
+    }
+
+
+def generate_go_cyclonedx(
+    source_dir: Path,
+    *,
+    root_version: str = "0.1.0",
+    root_license: str | None = None,
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    """Generate a CycloneDX 1.6 SBOM from go.mod (+ optional go.sum)."""
+    go_mod_path = source_dir / "go.mod"
+    if not go_mod_path.is_file() or go_mod_path.is_symlink():
+        raise FileNotFoundError(f"Missing regular go.mod under {source_dir}")
+
+    module_path: str | None = None
+    requires: list[tuple[str, str, bool]] = []
+    in_require_block = False
+
+    for raw_line in go_mod_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("//"):
+            continue
+        if in_require_block:
+            if line == ")":
+                in_require_block = False
+                continue
+            m = _GO_REQUIRE_ENTRY_RE.match(line)
+            if m:
+                mod, ver, rest = m.group(1), m.group(2), m.group(3)
+                requires.append((mod, ver, "indirect" in rest))
+            continue
+        if line.startswith("require ("):
+            in_require_block = True
+            continue
+        m_mod = _GO_MODULE_RE.match(line)
+        if m_mod:
+            module_path = m_mod.group(1)
+            continue
+        m_req = _GO_REQUIRE_SINGLE_RE.match(line)
+        if m_req:
+            mod, ver, rest = m_req.group(1), m_req.group(2), m_req.group(3)
+            requires.append((mod, ver, "indirect" in rest))
+
+    if not module_path:
+        raise ValueError("go.mod missing required 'module <path>' directive.")
+
+    # Parse optional go.sum for cryptographic verification record
+    gosum_hashes: dict[tuple[str, str], str] = {}
+    go_sum_path = source_dir / "go.sum"
+    if go_sum_path.is_file() and not go_sum_path.is_symlink():
+        for line in go_sum_path.read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) == 3 and not parts[1].endswith("/go.mod"):
+                gosum_hashes[(parts[0], parts[1])] = parts[2]
+
+    root_purl = _golang_purl(module_path, root_version)
+    components: list[dict[str, Any]] = []
+    root_dep_refs: list[str] = []
+    dependencies: list[dict[str, Any]] = []
+
+    for mod, ver, indirect in requires:
+        purl = _golang_purl(mod, ver)
+        root_dep_refs.append(purl)
+        props = [{"name": "cra:golang:indirect", "value": str(indirect).lower()}]
+        if (mod, ver) in gosum_hashes:
+            props.append({"name": "cra:golang:gosum", "value": gosum_hashes[(mod, ver)]})
+        components.append(
+            {
+                "type": "library",
+                "bom-ref": purl,
+                "name": mod,
+                "version": ver,
+                "purl": purl,
+                "properties": props,
+            }
+        )
+        dependencies.append({"ref": purl, "dependsOn": []})
+
+    dependencies.append({"ref": root_purl, "dependsOn": sorted(set(root_dep_refs))})
+
+    root_comp: dict[str, Any] = {
+        "type": "application",
+        "bom-ref": root_purl,
+        "name": module_path,
+        "version": root_version,
+        "purl": root_purl,
+        "properties": [{"name": "cra:ecosystem", "value": "golang"}],
+    }
+    if root_license:
+        root_comp["licenses"] = [{"expression": root_license}]
+
+    ts = timestamp or datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "serialNumber": _deterministic_serial_uuid(f"golang:{root_purl}:{len(components)}"),
+        "version": 1,
+        "metadata": {
+            "timestamp": ts,
+            "component": root_comp,
+        },
+        "components": sorted(components, key=lambda c: str(c["bom-ref"])),
+        "dependencies": sorted(dependencies, key=lambda d: str(d["ref"])),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Generate CycloneDX 1.6 SBOMs from Rust Cargo.lock or Go go.mod."
+    )
+    parser.add_argument("--ecosystem", required=True, choices=["rust", "go"])
+    parser.add_argument("--source", required=True, type=Path)
+    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--root-version", default="0.1.0")
+    parser.add_argument("--root-license", default=None)
+    parser.add_argument("--timestamp", default=None)
+    args = parser.parse_args(argv)
+
+    if args.ecosystem == "rust":
+        sbom = generate_cargo_cyclonedx(args.source, timestamp=args.timestamp)
+    else:
+        sbom = generate_go_cyclonedx(
+            args.source,
+            root_version=args.root_version,
+            root_license=args.root_license,
+            timestamp=args.timestamp,
+        )
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(sbom, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

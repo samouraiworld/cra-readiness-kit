@@ -1,0 +1,8 @@
+[package]
+name = "cra-demo-crate"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Minimal zero-dependency Rust fixture crate for CRA CycloneDX 1.6 SBOM verification."
+
+[dependencies]
