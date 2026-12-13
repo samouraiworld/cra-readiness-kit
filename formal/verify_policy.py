@@ -273,7 +273,43 @@ def verify_model_implementation_correspondence() -> ProofResult:
             "C1_model_impl_correspondence", False, "SPDX deny did not override allow"
         )
 
-    # T4 correspondence: invalid justification + valid impact_statement must be REJECTED
+    # T4 correspondence: valid envelope with invalid justification + valid impact_statement
+    # MUST be rejected specifically with VEX_INVALID (and accepted when justification is valid).
+    base_sbom_idx = SbomIdentityIndex(
+        product_exact={"pkg:pypi/demo@1.0.0"},
+        product_unversioned={"pkg:pypi/demo"},
+        component_exact=set(),
+        component_unversioned=set(),
+    )
+    rep_vex_ok = ValidationReport()
+    validate_openvex(
+        {
+            "@context": "https://openvex.dev/ns/v0.2.0",
+            "@id": "https://example.org/vex/1",
+            "author": "Sec",
+            "timestamp": "2026-12-13T12:00:00Z",
+            "version": 1,
+            "statements": [
+                {
+                    "vulnerability": {"name": "CVE-2026-0001"},
+                    "products": [{"@id": "pkg:pypi/demo@1.0.0"}],
+                    "status": "not_affected",
+                    "justification": "vulnerable_code_not_in_execute_path",
+                    "impact_statement": "Not reachable.",
+                }
+            ],
+        },
+        sbom_index=base_sbom_idx,
+        orphan_mode="fail",
+        report=rep_vex_ok,
+    )
+    if rep_vex_ok.exit_code() != 0:
+        return ProofResult(
+            "C1_model_impl_correspondence",
+            False,
+            f"validate_openvex rejected valid baseline statement: {rep_vex_ok.findings}",
+        )
+
     rep_vex = ValidationReport()
     validate_openvex(
         {
@@ -281,6 +317,7 @@ def verify_model_implementation_correspondence() -> ProofResult:
             "@id": "https://example.org/vex/1",
             "author": "Sec",
             "timestamp": "2026-12-13T12:00:00Z",
+            "version": 1,
             "statements": [
                 {
                     "vulnerability": {"name": "CVE-2026-0001"},
@@ -291,16 +328,11 @@ def verify_model_implementation_correspondence() -> ProofResult:
                 }
             ],
         },
-        sbom_index=SbomIdentityIndex(
-            product_exact={"pkg:pypi/demo@1.0.0"},
-            product_unversioned={"pkg:pypi/demo"},
-            component_exact=set(),
-            component_unversioned=set(),
-        ),
-        orphan_mode="strict",
+        sbom_index=base_sbom_idx,
+        orphan_mode="fail",
         report=rep_vex,
     )
-    if rep_vex.exit_code() == 0:
+    if not any(f.code == "VEX_INVALID" for f in rep_vex.findings):
         return ProofResult(
             "C1_model_impl_correspondence",
             False,

@@ -89,6 +89,55 @@ MUTANTS: tuple[SecurityMutant, ...] = (
         mutated="if False:",
         target_tests=("tests/test_validate_cra_bundle.py", "tests/test_properties.py"),
     ),
+    SecurityMutant(
+        name="rust_char_literal_unsafe_evasion",
+        rel_path="scripts/ecosystem_sbom.py",
+        original='elif ch == "\'" or (ch == "b" and nxt == "\'"):',
+        mutated="elif False:",
+        target_tests=("tests/test_ecosystem_sbom.py",),
+    ),
+    SecurityMutant(
+        name="go_local_replace_upstream_spoof",
+        rel_path="scripts/ecosystem_sbom.py",
+        original="if len(r_parts) == 1:",
+        mutated="if False and len(r_parts) == 1:",
+        target_tests=("tests/test_ecosystem_sbom.py",),
+    ),
+    SecurityMutant(
+        name="cargo_symlink_refusal_bypass",
+        rel_path="scripts/ecosystem_sbom.py",
+        original="if not cargo_lock_path.is_file() or cargo_lock_path.is_symlink():",
+        mutated="if not cargo_lock_path.is_file():",
+        target_tests=("tests/test_ecosystem_sbom.py",),
+    ),
+    SecurityMutant(
+        name="go_sum_symlink_refusal_bypass",
+        rel_path="scripts/ecosystem_sbom.py",
+        original="if go_sum_path.is_symlink():",
+        mutated="if False and go_sum_path.is_symlink():",
+        target_tests=("tests/test_ecosystem_sbom.py",),
+    ),
+    SecurityMutant(
+        name="purl_canonical_reencode_bypass",
+        rel_path="scripts/validate_cra_bundle.py",
+        original="encoded_segs = [quote(seg, safe=\"-_.\") for seg in [*namespace_segs, name]]",
+        mutated="encoded_segs = [*namespace_segs, name]",
+        target_tests=("tests/test_properties.py",),
+    ),
+    SecurityMutant(
+        name="json_duplicate_key_bypass",
+        rel_path="scripts/validate_cra_bundle.py",
+        original="if key in out:",
+        mutated="if False and key in out:",
+        target_tests=("tests/test_properties.py",),
+    ),
+    SecurityMutant(
+        name="openvex_invalid_orphan_mode_bypass",
+        rel_path="scripts/validate_cra_bundle.py",
+        original='if orphan_mode not in {"fail", "warn"}:',
+        mutated='if False and orphan_mode not in {"fail", "warn"}:',
+        target_tests=("tests/test_properties.py",),
+    ),
 )
 
 
@@ -131,8 +180,9 @@ def verify_isolated_baseline() -> None:
             [
                 sys.executable,
                 "-c",
-                "import spdx_parser, validate_cra_bundle; "
-                "print(spdx_parser.__file__); print(validate_cra_bundle.__file__)",
+                "import ecosystem_sbom, spdx_parser, validate_cra_bundle; "
+                "print(ecosystem_sbom.__file__); print(spdx_parser.__file__); "
+                "print(validate_cra_bundle.__file__)",
             ],
             cwd=ROOT,
             env=env,
@@ -143,7 +193,7 @@ def verify_isolated_baseline() -> None:
         loaded_paths = [line.strip() for line in probe.stdout.splitlines() if line.strip()]
         if (
             probe.returncode != 0
-            or len(loaded_paths) != 2
+            or len(loaded_paths) != 3
             or not all(
                 Path(p).resolve().is_relative_to(tmp_scripts.resolve()) for p in loaded_paths
             )

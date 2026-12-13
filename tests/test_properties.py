@@ -7,6 +7,7 @@ import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from spdx_parser import (
@@ -244,7 +245,7 @@ def test_prop_rfc9116_rejects_duplicate_preferred_languages(langs: list[str]) ->
 
 @DETERMINISTIC
 @given(
-    orphan_mode=st.sampled_from(["strict", "warn"]),
+    orphan_mode=st.sampled_from(["fail", "warn"]),
 )
 def test_prop_openvex_empty_statements_always_rejected(orphan_mode: str) -> None:
     report = ValidationReport()
@@ -301,3 +302,61 @@ def test_prop_cli_json_null_fails_closed(target_null: str) -> None:
         )
         rc = cli_main(["--sbom", str(sbom_path), "--policy", str(policy_path)])
         assert rc != 0
+
+
+def test_hardened_purl_distinctness_json_dups_rfc9116_and_orphan_mode() -> None:
+    # 1. Distinct PURLs with encoded delimiters MUST NOT collapse to the same canonical identity
+    p1 = parse_purl("pkg:generic/a%40b@1")
+    p2 = parse_purl("pkg:generic/a@b%401")
+    p3 = parse_purl("pkg:npm/evil%2Fx@1.0")
+    p4 = parse_purl("pkg:npm/evil/x@1.0")
+    assert p1 is not None and p2 is not None and p3 is not None and p4 is not None
+    assert p1.canonical != p2.canonical
+    assert p3.canonical != p4.canonical
+    assert parse_purl(p1.canonical) == p1
+    assert parse_purl(p3.canonical) == p3
+
+    # 2. Unsupported orphan_mode MUST raise ValueError (never silently downgrade to warn)
+    with pytest.raises(ValueError, match="Unsupported orphan_mode"):
+        validate_openvex(
+            {},
+            sbom_index=SbomIdentityIndex(set(), set(), set(), set()),
+            orphan_mode="strict",
+            report=ValidationReport(),
+        )
+
+    # 3. Duplicate JSON keys on an otherwise valid SBOM MUST be refused (parser-differential safety)
+    with tempfile.TemporaryDirectory(prefix="cra-dup-") as tmp:
+        root = Path(tmp)
+        sbom_p = root / "dup.json"
+        pol_p = root / "pol.json"
+        sbom_p.write_text(
+            '{"bomFormat":"CycloneDX","bomFormat":"CycloneDX","specVersion":"1.6","version":1,'
+            '"metadata":{"timestamp":"2026-12-13T12:00:00Z",'
+            '"component":{"type":"application","name":"app","version":"1.0.0",'
+            '"purl":"pkg:pypi/app@1.0.0","licenses":[{"expression":"MIT"}]}},'
+            '"components":[]}',
+            encoding="utf-8",
+        )
+        pol_p.write_text('{"allowed_spdx":["MIT"],"denied_spdx":[]}', encoding="utf-8")
+        assert cli_main(["--sbom", str(sbom_p), "--policy", str(pol_p)]) != 0
+
+    # 4. RFC 9116 Encryption dns:/openpgp4fpr: & IPv6 Contact valid; malformed Contact fails cleanly
+    now = datetime(2026, 12, 13, 12, 0, 0, tzinfo=UTC)
+    rep_ok = ValidationReport()
+    validate_security_txt(
+        "Contact: https://[2001:db8::1]/sec\n"
+        "Encryption: dns:security.example.org?type=OPENPGPKEY\n"
+        "Expires: 2027-03-01T00:00:00Z\n",
+        now=now,
+        report=rep_ok,
+    )
+    assert rep_ok.exit_code() == 0
+
+    rep_bad = ValidationReport()
+    validate_security_txt(
+        "Contact: https://[\nExpires: 2027-03-01T00:00:00Z\n",
+        now=now,
+        report=rep_bad,
+    )
+    assert rep_bad.exit_code() == 6

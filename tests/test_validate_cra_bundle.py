@@ -463,7 +463,8 @@ def test_markdown_summary_escapes_untrusted_injection_and_malformed_json_writes_
     )
     md = render_markdown_summary(rep)
     assert "![phish](https://evil.test)" not in md
-    assert r"\!\[phish\]\(https://evil.test\)" in md
+    assert "https://evil.test" not in md
+    assert r"\!\[phish\]\(https[:]//evil.test\)" in md
 
     # Malformed SBOM JSON still writes JSON & summary reports and returns exit 2
     bad_sbom = tmp_path / "bad.json"

@@ -122,8 +122,8 @@ runs:
           existing)
             ;;
           trivy-fs)
-            if [[ "$INPUT_TRIVY_IMAGE_REF" != *"@sha256:"* ]]; then
-              echo "::error::trivy-image-ref must be pinned by @sha256 digest."
+            if [[ ! "$INPUT_TRIVY_IMAGE_REF" =~ ^ghcr\.io/aquasecurity/trivy(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::trivy-image-ref must match ghcr.io/aquasecurity/trivy[:tag]@sha256:<64-hex>."
               exit 2
             fi
             EFFECTIVE_SBOM="${RUN_TMP}/trivy-cyclonedx.json"

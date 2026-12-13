@@ -107,6 +107,14 @@ class Finding:
     message: str
     exit_code: int
 
+    def __post_init__(self) -> None:
+        if self.severity not in {"error", "warning"}:
+            raise ValueError(f"Unsupported Finding severity: {self.severity!r}")
+        if self.severity == "error" and self.exit_code <= 0:
+            raise ValueError(f"Error finding {self.code!r} must have exit_code > 0.")
+        if self.severity == "warning" and self.exit_code != 0:
+            raise ValueError(f"Warning finding {self.code!r} must have exit_code == 0.")
+
 
 @dataclass
 class ValidationReport:
@@ -256,19 +264,23 @@ def parse_purl(raw_purl: str) -> ParsedPurl | None:
     if ptype == "pypi":
         name = re.sub(r"[-_.]+", "-", name)
 
-    base_path = "/".join([*namespace_segs, name])
+    encoded_segs = [quote(seg, safe="-_.") for seg in [*namespace_segs, name]]
+    base_path = "/".join(encoded_segs)
+    encoded_subpath = (
+        "/".join(quote(seg, safe="-_.") for seg in subpath.split("/")) if subpath else ""
+    )
     unversioned = f"pkg:{ptype}/{base_path}"
-    if subpath:
-        unversioned = f"{unversioned}#{subpath}"
+    if encoded_subpath:
+        unversioned = f"{unversioned}#{encoded_subpath}"
 
     canonical = f"pkg:{ptype}/{base_path}"
     if has_version:
-        canonical = f"{canonical}@{version}"
+        canonical = f"{canonical}@{quote(version, safe='+-_.')}"
     if qualifiers:
         q_str = "&".join(f"{k}={quote(v, safe='')}" for k, v in qualifiers)
         canonical = f"{canonical}?{q_str}"
-    if subpath:
-        canonical = f"{canonical}#{subpath}"
+    if encoded_subpath:
+        canonical = f"{canonical}#{encoded_subpath}"
 
     return ParsedPurl(
         canonical=canonical,
@@ -1209,6 +1221,8 @@ def validate_openvex(
     report: ValidationReport,
 ) -> None:
     """Validate OpenVEX v0.2.0 envelope, statements, and product/subcomponent cross-checks."""
+    if orphan_mode not in {"fail", "warn"}:
+        raise ValueError(f"Unsupported orphan_mode {orphan_mode!r}; expected 'fail' or 'warn'.")
     if not isinstance(vex, dict):
         report.add(Finding("VEX_INVALID", "error", "openvex", "OpenVEX must be a JSON object.", 5))
         return
@@ -1480,13 +1494,30 @@ def _unwrap_pgp_cleartext(lines: list[str]) -> tuple[list[str], bool]:
     return body_lines, (in_body and found_sig_begin and found_sig_end)
 
 
+def _is_valid_https_uri(uri: str) -> bool:
+    if not uri or any(ch.isspace() for ch in uri):
+        return False
+    try:
+        parsed = urlparse(uri)
+        _ = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https" or not parsed.netloc or not parsed.hostname:
+        return False
+    host = parsed.hostname
+    return ("." in host) or (":" in host)
+
+
 def _is_valid_contact_uri(uri: str) -> bool:
     if not uri or any(ch.isspace() for ch in uri):
         return False
-    parsed = urlparse(uri)
+    try:
+        parsed = urlparse(uri)
+    except ValueError:
+        return False
     scheme = parsed.scheme.lower()
     if scheme == "https":
-        return bool(parsed.netloc and "." in parsed.hostname.lower()) if parsed.hostname else False
+        return _is_valid_https_uri(uri)
     if scheme == "mailto":
         addr = parsed.path
         if "@" not in addr:
@@ -1494,7 +1525,7 @@ def _is_valid_contact_uri(uri: str) -> bool:
         local, domain = addr.rsplit("@", 1)
         return bool(local and domain and "." in domain)
     if scheme == "tel":
-        return any(ch.isdigit() for ch in parsed.path)
+        return bool(re.fullmatch(r"\+?[0-9().\-]{3,32}", parsed.path))
     return False
 
 
@@ -1576,18 +1607,43 @@ def validate_security_txt(raw_text: str, *, now: datetime, report: ValidationRep
                         6,
                     )
                 )
-        elif field_name in ("canonical", "policy", "encryption", "acknowledgments", "hiring"):
-            parsed_uri = urlparse(field_val)
-            if parsed_uri.scheme.lower() != "https" or not parsed_uri.netloc:
+        elif field_name == "encryption":
+            # RFC 9116 Section 2.5.4: web URIs must use https://; dns: and openpgp4fpr: are valid.
+            try:
+                parsed_enc = urlparse(field_val)
+            except ValueError:
+                parsed_enc = None
+            enc_scheme = parsed_enc.scheme.lower() if parsed_enc else ""
+            enc_ok = (
+                _is_valid_https_uri(field_val)
+                if enc_scheme in {"https", "http"}
+                else enc_scheme in {"dns", "openpgp4fpr"} and bool(parsed_enc and parsed_enc.path)
+            )
+            if not enc_ok:
                 report.add(
                     Finding(
                         "SECURITY_TXT_INVALID",
                         "error",
                         "security_txt",
-                        f"Line {lineno}: {key.strip()} URI must use https:// per RFC 9116.",
+                        f"Line {lineno}: Encryption URI must use https://, dns:, or openpgp4fpr:.",
                         6,
                     )
                 )
+        elif field_name in (
+            "canonical",
+            "policy",
+            "acknowledgments",
+            "hiring",
+        ) and not _is_valid_https_uri(field_val):
+            report.add(
+                Finding(
+                    "SECURITY_TXT_INVALID",
+                    "error",
+                    "security_txt",
+                    f"Line {lineno}: {key.strip()} URI must use https:// per RFC 9116.",
+                    6,
+                )
+            )
 
     if not contacts:
         report.add(
@@ -1656,12 +1712,24 @@ def validate_security_txt(raw_text: str, *, now: datetime, report: ValidationRep
         )
 
 
+_INVISIBLE_CF_RE = re.compile(
+    r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\ufff9-\ufffb]"
+)
+_AUTOLINK_RE = re.compile(r"(https?://|www\.)", re.IGNORECASE)
+
+
 def _sanitize_markdown_text(text: str, max_len: int = 240) -> str:
-    """Neutralize Markdown/HTML control characters and newlines from untrusted inputs."""
-    single_line = " ".join(text.replace("\r", " ").replace("\n", " ").split())
+    """Neutralize Markdown/HTML control characters, bidi controls, and GFM autolinks."""
+    stripped = _INVISIBLE_CF_RE.sub("", text)
+    single_line = " ".join(stripped.replace("\r", " ").replace("\n", " ").split())
     if len(single_line) > max_len:
         single_line = single_line[: max_len - 3] + "..."
-    return _MD_ESCAPE_RE.sub(r"\\\1", single_line)
+    escaped = _MD_ESCAPE_RE.sub(r"\\\1", single_line)
+    # Break bare GFM autolinks so untrusted component names cannot render clickable links.
+    return _AUTOLINK_RE.sub(
+        lambda m: m.group(0).replace("://", "[:]//").replace("www.", "www[.]"),
+        escaped,
+    )
 
 
 def render_markdown_summary(report: ValidationReport) -> str:
@@ -1698,6 +1766,24 @@ def render_markdown_summary(report: ValidationReport) -> str:
     return "\n".join(lines) + "\n"
 
 
+_MAX_INPUT_FILE_BYTES = 16 * 1024 * 1024
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(
+                f"Duplicate JSON object key {key!r} refused for parser-differential safety."
+            )
+        out[key] = value
+    return out
+
+
+def _reject_json_constant(val: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant {val!r} is forbidden.")
+
+
 def _load_json_safe(
     path: Path,
     *,
@@ -1708,13 +1794,22 @@ def _load_json_safe(
     report: ValidationReport,
 ) -> Any | None:
     try:
+        if path.is_symlink() or not path.is_file():
+            raise OSError("Input must be a regular non-symlink file.")
+        st = path.stat()
+        if st.st_size > _MAX_INPUT_FILE_BYTES:
+            raise OSError(f"File size {st.st_size} exceeds {_MAX_INPUT_FILE_BYTES}-byte limit.")
         raw = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as err:
         report.add(Finding(code, "error", category, f"Failed to read {label}: {err}", exit_code))
         return _LOAD_ERROR
     try:
-        return json.loads(raw)
-    except json.JSONDecodeError as err:
+        return json.loads(
+            raw,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except (json.JSONDecodeError, ValueError, RecursionError) as err:
         report.add(Finding(code, "error", category, f"Malformed JSON in {label}: {err}", exit_code))
         return _LOAD_ERROR
 

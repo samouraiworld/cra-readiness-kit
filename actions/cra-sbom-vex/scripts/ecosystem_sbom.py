@@ -22,21 +22,23 @@ from urllib.parse import quote
 
 UTC = timezone.utc  # noqa: UP017
 
-_RUST_UNSAFE_RE = re.compile(r"\bunsafe\s*(?:\{|fn\b|impl\b|trait\b|extern\b)")
-_RUST_EXTERN_RE = re.compile(r'\bextern\s+(?:(?:"[^"]*")?\s*)?(?:\{|fn\b)')
+_RUST_UNSAFE_RE = re.compile(r"\bunsafe\s*(?:\{|\(|fn\b|impl\b|trait\b|extern\b)")
+_RUST_EXTERN_RE = re.compile(r'\bextern\s+(?:"[^"]*"\s*)?(?:\{|fn\b)')
 _GO_MODULE_RE = re.compile(r"^module\s+(\S+)\s*$")
 _GO_REQUIRE_SINGLE_RE = re.compile(r"^require\s+(\S+)\s+(\S+)(.*)$")
 _GO_REQUIRE_ENTRY_RE = re.compile(r"^(\S+)\s+(\S+)(.*)$")
+_MAX_RS_FILE_BYTES = 5 * 1024 * 1024
 
 
 @dataclass(frozen=True)
 class RustSafetyAudit:
-    """Static count of unsafe blocks, extern FFI declarations, and build scripts."""
+    """Heuristic static count of unsafe blocks, extern FFI declarations, and build scripts."""
 
     rs_files_scanned: int
     unsafe_occurrences: int
     extern_ffi_occurrences: int
     build_rs_files: tuple[str, ...]
+    skipped_symlink_rs_files: int = 0
 
 
 def _strip_rust_comments_and_strings(source: str, *, keep_abi_strings: bool = False) -> str:
@@ -81,6 +83,23 @@ def _strip_rust_comments_and_strings(source: str, *, keep_abi_strings: bool = Fa
             else:
                 out.append(ch)
                 i += 1
+        elif ch == "'" or (ch == "b" and nxt == "'"):
+            # Distinguish Rust char / byte-char literals ('"', '\'', '\x22') from lifetimes ('a).
+            q_pos = i + 1 if ch == "b" else i
+            if q_pos + 1 < n and source[q_pos + 1] == "\\":
+                end_c = q_pos + 2
+                while end_c < n and source[end_c] != "'" and (end_c - q_pos) <= 16:
+                    end_c += 1
+                if end_c < n and source[end_c] == "'":
+                    out.append("' '")
+                    i = end_c + 1
+                    continue
+            elif q_pos + 2 < n and source[q_pos + 2] == "'":
+                out.append("' '")
+                i = q_pos + 3
+                continue
+            out.append(ch)
+            i += 1
         elif ch == '"':
             start_q = i
             i += 1
@@ -103,17 +122,23 @@ def _strip_rust_comments_and_strings(source: str, *, keep_abi_strings: bool = Fa
 
 
 def audit_rust_unsafe_and_ffi(source_dir: Path) -> RustSafetyAudit:
-    """Scan non-symlink .rs files under source_dir (excluding target/) for unsafe/FFI markers."""
+    """Heuristic scan of .rs files under source_dir (excluding root target/) for unsafe/FFI."""
     rs_files = 0
+    skipped_symlinks = 0
     unsafe_count = 0
     extern_count = 0
     build_scripts: list[str] = []
 
     for path in sorted(source_dir.rglob("*.rs")):
-        if path.is_symlink() or not path.is_file():
-            continue
         rel = path.relative_to(source_dir)
-        if "target" in rel.parts or ".git" in rel.parts:
+        if (rel.parts and rel.parts[0] == "target") or ".git" in rel.parts:
+            continue
+        if path.is_symlink():
+            skipped_symlinks += 1
+            continue
+        if not path.is_file():
+            continue
+        if path.stat().st_size > _MAX_RS_FILE_BYTES:
             continue
         rs_files += 1
         if path.name == "build.rs":
@@ -128,6 +153,7 @@ def audit_rust_unsafe_and_ffi(source_dir: Path) -> RustSafetyAudit:
         unsafe_occurrences=unsafe_count,
         extern_ffi_occurrences=extern_count,
         build_rs_files=tuple(build_scripts),
+        skipped_symlink_rs_files=skipped_symlinks,
     )
 
 
@@ -136,8 +162,15 @@ def _deterministic_serial_uuid(seed: str) -> str:
     return f"urn:uuid:{d[0:8]}-{d[8:12]}-4{d[13:16]}-a{d[17:20]}-{d[20:32]}"
 
 
-def _cargo_purl(name: str, version: str) -> str:
-    return f"pkg:cargo/{quote(name.lower(), safe='-_.')}@{quote(version, safe='+-_.')}"
+def _cargo_purl(name: str, version: str, source: str | None = None) -> str:
+    base = f"pkg:cargo/{quote(name.lower(), safe='-_.')}@{quote(version, safe='+-_.')}"
+    if not source:
+        return base
+    if source.startswith("git+"):
+        return f"{base}?vcs_url={quote(source, safe='')}"
+    if source != "registry+https://github.com/rust-lang/crates.io-index":
+        return f"{base}?repository_url={quote(source, safe='')}"
+    return base
 
 
 def _golang_purl(module_path: str, version: str) -> str:
@@ -145,19 +178,23 @@ def _golang_purl(module_path: str, version: str) -> str:
     return f"pkg:golang/{'/'.join(parts)}@{quote(version, safe='+-_.')}"
 
 
-def _parse_cargo_dep_ref(dep_spec: str) -> tuple[str, str | None]:
-    """Parse Cargo.lock dependency string: 'name' or 'name version' or 'name version (source)'."""
+def _parse_cargo_dep_ref(dep_spec: str) -> tuple[str, str | None, str | None]:
+    """Parse Cargo.lock dependency string: 'name' | 'name version' | 'name version (source)'."""
     tokens = dep_spec.split()
-    if len(tokens) >= 2:
-        return tokens[0], tokens[1]
-    return tokens[0], None
+    if not tokens:
+        return "", None, None
+    name = tokens[0]
+    ver = tokens[1] if len(tokens) >= 2 else None
+    src: str | None = None
+    if len(tokens) >= 3 and tokens[2].startswith("(") and tokens[-1].endswith(")"):
+        src = " ".join(tokens[2:])[1:-1]
+    return name, ver, src
 
 
 def generate_cargo_cyclonedx(
     source_dir: Path,
     *,
     timestamp: str | None = None,
-    default_dependency_license: str | None = None,
 ) -> dict[str, Any]:
     """Generate a CycloneDX 1.6 SBOM from Cargo.toml + Cargo.lock with Rust safety properties."""
     cargo_toml_path = source_dir / "Cargo.toml"
@@ -190,7 +227,7 @@ def generate_cargo_cyclonedx(
     if not isinstance(packages, list):
         raise ValueError("Cargo.lock [[package]] must be an array.")
 
-    by_name: dict[str, list[tuple[str, str]]] = {}
+    by_name: dict[str, list[tuple[str, str, str]]] = {}
     name_ver_counts: dict[tuple[str, str], int] = {}
     for pkg in packages:
         if not isinstance(pkg, dict):
@@ -201,10 +238,11 @@ def generate_cargo_cyclonedx(
             name_ver_counts[(pname, pver)] = name_ver_counts.get((pname, pver), 0) + 1
 
     def _pkg_bom_ref(pkg: dict[str, Any], pname: str, pver: str) -> str:
+        src_val = pkg.get("source")
+        src_str = str(src_val) if isinstance(src_val, str) else ""
         base = _cargo_purl(pname, pver)
         if name_ver_counts.get((pname, pver), 0) <= 1:
             return base
-        src_str = str(pkg.get("source", ""))
         suffix = hashlib.sha256(src_str.encode("utf-8")).hexdigest()[:8]
         return f"{base}#src-{suffix}"
 
@@ -213,8 +251,10 @@ def generate_cargo_cyclonedx(
             continue
         pname = str(pkg.get("name", ""))
         pver = str(pkg.get("version", ""))
+        src_val = pkg.get("source")
+        src_str = str(src_val) if isinstance(src_val, str) else ""
         if pname and pver:
-            by_name.setdefault(pname, []).append((pver, _pkg_bom_ref(pkg, pname, pver)))
+            by_name.setdefault(pname, []).append((pver, src_str, _pkg_bom_ref(pkg, pname, pver)))
 
     components: list[dict[str, Any]] = []
     dependencies: list[dict[str, Any]] = []
@@ -227,7 +267,9 @@ def generate_cargo_cyclonedx(
         pver = str(pkg.get("version", ""))
         if not pname or not pver:
             continue
-        purl = _cargo_purl(pname, pver)
+        src_val = pkg.get("source")
+        src_opt: str | None = str(src_val) if isinstance(src_val, str) else None
+        is_local_path = src_opt is None
         bom_ref = _pkg_bom_ref(pkg, pname, pver)
         dep_refs: list[str] = []
         raw_deps = pkg.get("dependencies", [])
@@ -235,14 +277,20 @@ def generate_cargo_cyclonedx(
             for raw_dep in raw_deps:
                 if not isinstance(raw_dep, str):
                     continue
-                dname, dver = _parse_cargo_dep_ref(raw_dep)
+                dname, dver, dsrc = _parse_cargo_dep_ref(raw_dep)
+                if not dname:
+                    continue
                 candidates = by_name.get(dname, [])
-                if dver is not None:
-                    matched = [ref for ver, ref in candidates if ver == dver]
+                if dver is not None and dsrc is not None:
+                    matched = [ref for ver, src, ref in candidates if ver == dver and src == dsrc]
                     if matched:
                         dep_refs.append(matched[0])
+                elif dver is not None:
+                    matched = [ref for ver, _src, ref in candidates if ver == dver]
+                    if len(matched) == 1:
+                        dep_refs.append(matched[0])
                 elif len(candidates) == 1:
-                    dep_refs.append(candidates[0][1])
+                    dep_refs.append(candidates[0][2])
 
         dependencies.append({"ref": bom_ref, "dependsOn": sorted(set(dep_refs))})
 
@@ -255,13 +303,14 @@ def generate_cargo_cyclonedx(
             "bom-ref": bom_ref,
             "name": pname,
             "version": pver,
-            "purl": purl,
         }
+        if not is_local_path:
+            comp["purl"] = _cargo_purl(pname, pver, src_opt)
+        else:
+            comp["properties"] = [{"name": "cra:cargo:source-kind", "value": "local-path"}]
         checksum = pkg.get("checksum")
         if isinstance(checksum, str) and re.fullmatch(r"[0-9a-fA-F]{64}", checksum):
             comp["hashes"] = [{"alg": "SHA-256", "content": checksum.lower()}]
-        if default_dependency_license:
-            comp["licenses"] = [{"expression": default_dependency_license}]
         components.append(comp)
 
     if not root_seen:
@@ -320,7 +369,7 @@ def generate_go_cyclonedx(
 
     module_path: str | None = None
     requires: list[tuple[str, str, bool]] = []
-    replacements: dict[tuple[str, str | None], tuple[str, str]] = {}
+    replacements: dict[tuple[str, str | None], tuple[str, str | None]] = {}
     block_mode: str | None = None  # "require" | "replace" | None
 
     def _parse_replace_spec(spec: str) -> None:
@@ -329,14 +378,19 @@ def generate_go_cyclonedx(
         lhs, rhs = (part.strip() for part in spec.split("=>", 1))
         l_parts = lhs.split()
         r_parts = rhs.split()
-        if not l_parts or len(r_parts) < 2:
+        if not l_parts or not r_parts:
             return
         old_mod = l_parts[0]
         old_ver = l_parts[1] if len(l_parts) >= 2 else None
-        replacements[(old_mod, old_ver)] = (r_parts[0], r_parts[1])
+        if len(r_parts) == 1:
+            # Local filesystem replace directive (e.g. `replace example.org/dep => ./forks/dep`)
+            replacements[(old_mod, old_ver)] = (r_parts[0], None)
+        else:
+            replacements[(old_mod, old_ver)] = (r_parts[0], r_parts[1])
 
     for raw_line in go_mod_path.read_text(encoding="utf-8").splitlines():
-        has_indirect = "indirect" in raw_line.split("//", 1)[1] if "//" in raw_line else False
+        comment = raw_line.split("//", 1)[1].strip() if "//" in raw_line else ""
+        has_indirect = comment == "indirect" or comment.startswith("indirect ")
         code = raw_line.split("//", 1)[0].strip()
         if not code:
             continue
@@ -392,6 +446,27 @@ def generate_go_cyclonedx(
         mod, ver = replacements.get(
             (orig_mod, orig_ver), replacements.get((orig_mod, None), (orig_mod, orig_ver))
         )
+        if ver is None:
+            # Local replace target: do NOT emit upstream registry PURL or upstream go.sum hash.
+            local_ref = f"local-go-replace:{orig_mod}@{orig_ver}"
+            if local_ref in seen_purls:
+                continue
+            seen_purls.add(local_ref)
+            root_dep_refs.append(local_ref)
+            components.append(
+                {
+                    "type": "library",
+                    "bom-ref": local_ref,
+                    "name": orig_mod,
+                    "version": orig_ver,
+                    "properties": [
+                        {"name": "cra:golang:indirect", "value": str(indirect).lower()},
+                        {"name": "cra:golang:replace-local", "value": mod},
+                    ],
+                }
+            )
+            continue
+
         purl = _golang_purl(mod, ver)
         if purl in seen_purls:
             continue
@@ -410,7 +485,6 @@ def generate_go_cyclonedx(
                 "properties": props,
             }
         )
-        dependencies.append({"ref": purl, "dependsOn": []})
 
     dependencies.append({"ref": root_purl, "dependsOn": sorted(set(root_dep_refs))})
 
