@@ -208,3 +208,41 @@ def test_ecosystem_sbom_rejects_missing_or_symlinked_lockfiles_and_resolves_work
         (root / "go.mod").symlink_to(go_outside)
         with pytest.raises(FileNotFoundError):
             generate_go_cyclonedx(root)
+
+        # Source-distinct Cargo packages get unique CycloneDX 1.6 bom-refs
+        dup_dir = root / "dup-cargo"
+        dup_dir.mkdir()
+        (dup_dir / "Cargo.toml").write_text(
+            '[package]\nname = "app"\nversion = "1.0.0"\nlicense = "MIT"\n',
+            encoding="utf-8",
+        )
+        (dup_dir / "Cargo.lock").write_text(
+            'version = 4\n'
+            '[[package]]\nname = "app"\nversion = "1.0.0"\n'
+            '[[package]]\nname = "dep"\nversion = "1.0.0"\n'
+            'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+            '[[package]]\nname = "dep"\nversion = "1.0.0"\n'
+            'source = "git+https://example.org/dep#1234567"\n',
+            encoding="utf-8",
+        )
+        dup_sbom = generate_cargo_cyclonedx(dup_dir, timestamp="2026-12-13T12:00:00Z")
+        bom_refs = [c["bom-ref"] for c in dup_sbom["components"]]
+        assert len(bom_refs) == 2 and len(set(bom_refs)) == 2
+
+        # Go `) // comment` block termination, `replace` directive, and symlinked go.sum refusal
+        go_rep = root / "go-rep"
+        go_rep.mkdir()
+        (go_rep / "go.mod").write_text(
+            "module example.org/main\n"
+            "require (\n"
+            "\texample.org/old v1.0.0\n"
+            ") // end require\n"
+            "replace example.org/old => example.org/fork v1.2.0\n",
+            encoding="utf-8",
+        )
+        rep_sbom = generate_go_cyclonedx(go_rep, timestamp="2026-12-13T12:00:00Z")
+        assert [c["purl"] for c in rep_sbom["components"]] == ["pkg:golang/example.org/fork@v1.2.0"]
+
+        (go_rep / "go.sum").symlink_to(go_outside)
+        with pytest.raises(FileNotFoundError):
+            generate_go_cyclonedx(go_rep)

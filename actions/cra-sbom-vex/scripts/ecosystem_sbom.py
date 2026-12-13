@@ -191,13 +191,30 @@ def generate_cargo_cyclonedx(
         raise ValueError("Cargo.lock [[package]] must be an array.")
 
     by_name: dict[str, list[tuple[str, str]]] = {}
+    name_ver_counts: dict[tuple[str, str], int] = {}
     for pkg in packages:
         if not isinstance(pkg, dict):
             continue
         pname = str(pkg.get("name", ""))
         pver = str(pkg.get("version", ""))
         if pname and pver:
-            by_name.setdefault(pname, []).append((pver, _cargo_purl(pname, pver)))
+            name_ver_counts[(pname, pver)] = name_ver_counts.get((pname, pver), 0) + 1
+
+    def _pkg_bom_ref(pkg: dict[str, Any], pname: str, pver: str) -> str:
+        base = _cargo_purl(pname, pver)
+        if name_ver_counts.get((pname, pver), 0) <= 1:
+            return base
+        src_str = str(pkg.get("source", ""))
+        suffix = hashlib.sha256(src_str.encode("utf-8")).hexdigest()[:8]
+        return f"{base}#src-{suffix}"
+
+    for pkg in packages:
+        if not isinstance(pkg, dict):
+            continue
+        pname = str(pkg.get("name", ""))
+        pver = str(pkg.get("version", ""))
+        if pname and pver:
+            by_name.setdefault(pname, []).append((pver, _pkg_bom_ref(pkg, pname, pver)))
 
     components: list[dict[str, Any]] = []
     dependencies: list[dict[str, Any]] = []
@@ -211,6 +228,7 @@ def generate_cargo_cyclonedx(
         if not pname or not pver:
             continue
         purl = _cargo_purl(pname, pver)
+        bom_ref = _pkg_bom_ref(pkg, pname, pver)
         dep_refs: list[str] = []
         raw_deps = pkg.get("dependencies", [])
         if isinstance(raw_deps, list):
@@ -226,7 +244,7 @@ def generate_cargo_cyclonedx(
                 elif len(candidates) == 1:
                     dep_refs.append(candidates[0][1])
 
-        dependencies.append({"ref": purl, "dependsOn": sorted(set(dep_refs))})
+        dependencies.append({"ref": bom_ref, "dependsOn": sorted(set(dep_refs))})
 
         if pname == root_name and pver == root_version:
             root_seen = True
@@ -234,7 +252,7 @@ def generate_cargo_cyclonedx(
 
         comp: dict[str, Any] = {
             "type": "library",
-            "bom-ref": purl,
+            "bom-ref": bom_ref,
             "name": pname,
             "version": pver,
             "purl": purl,
@@ -302,40 +320,63 @@ def generate_go_cyclonedx(
 
     module_path: str | None = None
     requires: list[tuple[str, str, bool]] = []
-    in_require_block = False
+    replacements: dict[tuple[str, str | None], tuple[str, str]] = {}
+    block_mode: str | None = None  # "require" | "replace" | None
+
+    def _parse_replace_spec(spec: str) -> None:
+        if "=>" not in spec:
+            return
+        lhs, rhs = (part.strip() for part in spec.split("=>", 1))
+        l_parts = lhs.split()
+        r_parts = rhs.split()
+        if not l_parts or len(r_parts) < 2:
+            return
+        old_mod = l_parts[0]
+        old_ver = l_parts[1] if len(l_parts) >= 2 else None
+        replacements[(old_mod, old_ver)] = (r_parts[0], r_parts[1])
 
     for raw_line in go_mod_path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("//"):
+        has_indirect = "indirect" in raw_line.split("//", 1)[1] if "//" in raw_line else False
+        code = raw_line.split("//", 1)[0].strip()
+        if not code:
             continue
-        if in_require_block:
-            if line == ")":
-                in_require_block = False
+        if block_mode is not None:
+            if code == ")":
+                block_mode = None
                 continue
-            m = _GO_REQUIRE_ENTRY_RE.match(line)
-            if m:
-                mod, ver, rest = m.group(1), m.group(2), m.group(3)
-                requires.append((mod, ver, "indirect" in rest))
+            if block_mode == "require":
+                m = _GO_REQUIRE_ENTRY_RE.match(code)
+                if m:
+                    requires.append((m.group(1), m.group(2), has_indirect))
+            elif block_mode == "replace":
+                _parse_replace_spec(code)
             continue
-        if line.startswith("require ("):
-            in_require_block = True
+        if re.match(r"^require\s*\($", code):
+            block_mode = "require"
             continue
-        m_mod = _GO_MODULE_RE.match(line)
+        if re.match(r"^replace\s*\($", code):
+            block_mode = "replace"
+            continue
+        m_mod = _GO_MODULE_RE.match(code)
         if m_mod:
             module_path = m_mod.group(1)
             continue
-        m_req = _GO_REQUIRE_SINGLE_RE.match(line)
+        m_req = _GO_REQUIRE_SINGLE_RE.match(code)
         if m_req:
-            mod, ver, rest = m_req.group(1), m_req.group(2), m_req.group(3)
-            requires.append((mod, ver, "indirect" in rest))
+            requires.append((m_req.group(1), m_req.group(2), has_indirect))
+            continue
+        if code.startswith("replace "):
+            _parse_replace_spec(code[len("replace ") :].strip())
 
     if not module_path:
         raise ValueError("go.mod missing required 'module <path>' directive.")
 
-    # Parse optional go.sum for cryptographic verification record
+    # Refuse symlinked go.sum rather than silently ignoring it
     gosum_hashes: dict[tuple[str, str], str] = {}
     go_sum_path = source_dir / "go.sum"
-    if go_sum_path.is_file() and not go_sum_path.is_symlink():
+    if go_sum_path.is_symlink():
+        raise FileNotFoundError(f"Refused symlinked go.sum under {source_dir}")
+    if go_sum_path.is_file():
         for line in go_sum_path.read_text(encoding="utf-8").splitlines():
             parts = line.split()
             if len(parts) == 3 and not parts[1].endswith("/go.mod"):
@@ -345,9 +386,16 @@ def generate_go_cyclonedx(
     components: list[dict[str, Any]] = []
     root_dep_refs: list[str] = []
     dependencies: list[dict[str, Any]] = []
+    seen_purls: set[str] = set()
 
-    for mod, ver, indirect in requires:
+    for orig_mod, orig_ver, indirect in requires:
+        mod, ver = replacements.get(
+            (orig_mod, orig_ver), replacements.get((orig_mod, None), (orig_mod, orig_ver))
+        )
         purl = _golang_purl(mod, ver)
+        if purl in seen_purls:
+            continue
+        seen_purls.add(purl)
         root_dep_refs.append(purl)
         props = [{"name": "cra:golang:indirect", "value": str(indirect).lower()}]
         if (mod, ver) in gosum_hashes:
@@ -414,6 +462,8 @@ def main(argv: list[str] | None = None) -> int:
             timestamp=args.timestamp,
         )
 
+    if args.out.is_symlink():
+        raise ValueError(f"Refused writing SBOM through symlink: {args.out}")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(sbom, indent=2) + "\n", encoding="utf-8")
     return 0
