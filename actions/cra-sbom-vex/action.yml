@@ -1,0 +1,173 @@
+name: CRA SBOM, SPDX & OpenVEX Readiness Gate
+description: Validate CycloneDX 1.5/1.6 SBOMs, SPDX license policies, OpenVEX v0.2.0 statements, and RFC 9116 security.txt.
+
+inputs:
+  sbom-source:
+    description: Source mode for SBOM ('existing' for pre-generated SBOM, or 'trivy-fs' to scan filesystem with pinned Trivy).
+    required: false
+    default: existing
+  sbom-path:
+    description: Path to CycloneDX 1.5/1.6 JSON SBOM (used directly when sbom-source=existing, or output path for trivy-fs).
+    required: false
+    default: sbom-cyclonedx.json
+  policy-preset:
+    description: Built-in trusted policy preset (default-permissive or default-copyleft-ok). Ignored if license-policy is set.
+    required: false
+    default: default-permissive
+  license-policy:
+    description: Optional path to a custom SPDX license policy JSON (must be outside $GITHUB_WORKSPACE unless allow-workspace-policy is true).
+    required: false
+    default: ""
+  allow-workspace-policy:
+    description: Explicitly allow loading license-policy from inside $GITHUB_WORKSPACE (UNSAFE on untrusted PRs).
+    required: false
+    default: "false"
+  vex-path:
+    description: Optional path to OpenVEX v0.2.0 JSON document.
+    required: false
+    default: ""
+  vex-orphan-mode:
+    description: Policy for unresolved VEX product references (fail or warn).
+    required: false
+    default: fail
+  security-txt-path:
+    description: Optional path to RFC 9116 security.txt.
+    required: false
+    default: ""
+  reference-time:
+    description: Optional RFC 3339 UTC timestamp (--now) for deterministic checks.
+    required: false
+    default: ""
+  fail-on-unlicensed:
+    description: Fail closed when a library component omits license metadata.
+    required: false
+    default: "false"
+  trivy-image-ref:
+    description: Digest-pinned Trivy OCI image reference (ghcr.io/aquasecurity/trivy@sha256:..., required when sbom-source=trivy-fs).
+    required: false
+    default: ""
+
+outputs:
+  sbom-schema-valid:
+    description: Whether the SBOM passed CycloneDX 1.5/1.6 schema checks.
+    value: ${{ steps.validate.outputs.sbom-schema-valid }}
+  policy-checks-passed:
+    description: Whether kit policy checks (PURL, bom-ref, SPDX, OpenVEX, security.txt) passed.
+    value: ${{ steps.validate.outputs.policy-checks-passed }}
+  component-count:
+    description: Number of inventoried BOM components.
+    value: ${{ steps.validate.outputs.component-count }}
+  license-violations:
+    description: Count of SPDX license policy violations.
+    value: ${{ steps.validate.outputs.license-violations }}
+  vex-statements:
+    description: Count of OpenVEX statements verified.
+    value: ${{ steps.validate.outputs.vex-statements }}
+  summary-path:
+    description: Path to generated Markdown verification summary.
+    value: ${{ steps.validate.outputs.summary-path }}
+
+runs:
+  using: composite
+  steps:
+    - name: Validate CRA & supply-chain bundle
+      id: validate
+      shell: bash
+      env:
+        ACTION_DIR: ${{ github.action_path }}
+        INPUT_SBOM_SOURCE: ${{ inputs.sbom-source }}
+        INPUT_SBOM_PATH: ${{ inputs.sbom-path }}
+        INPUT_POLICY_PRESET: ${{ inputs.policy-preset }}
+        INPUT_LICENSE_POLICY: ${{ inputs.license-policy }}
+        INPUT_ALLOW_WORKSPACE_POLICY: ${{ inputs.allow-workspace-policy }}
+        INPUT_VEX_PATH: ${{ inputs.vex-path }}
+        INPUT_VEX_ORPHAN_MODE: ${{ inputs.vex-orphan-mode }}
+        INPUT_SECURITY_TXT_PATH: ${{ inputs.security-txt-path }}
+        INPUT_REFERENCE_TIME: ${{ inputs.reference-time }}
+        INPUT_FAIL_ON_UNLICENSED: ${{ inputs.fail-on-unlicensed }}
+        INPUT_TRIVY_IMAGE_REF: ${{ inputs.trivy-image-ref }}
+      run: |
+        set -euo pipefail
+
+        # Unique temporary directory per invocation prevents cross-invocation report leakage.
+        RUN_TMP="$(mktemp -d "${RUNNER_TEMP:-/tmp}/cra-readiness.XXXXXX")"
+        SUMMARY_FILE="${RUN_TMP}/cra-readiness-summary.md"
+        JSON_FILE="${RUN_TMP}/cra-readiness-report.json"
+
+        # Resolve policy securely: allowlist built-in presets, block untrusted workspace policies by default.
+        if [ -n "$INPUT_LICENSE_POLICY" ]; then
+          POLICY_PATH="$(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$INPUT_LICENSE_POLICY")"
+          if [ "$INPUT_ALLOW_WORKSPACE_POLICY" != "true" ] && [ -n "${GITHUB_WORKSPACE:-}" ]; then
+            WS_REAL="$(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$GITHUB_WORKSPACE")"
+            if [[ "$POLICY_PATH" == "$WS_REAL" || "$POLICY_PATH" == "$WS_REAL/"* ]]; then
+              echo "::error::Refusing custom license-policy inside GITHUB_WORKSPACE ($POLICY_PATH). Load policy from a trusted base checkout or set allow-workspace-policy=true only for trusted refs."
+              exit 4
+            fi
+          fi
+        else
+          case "$INPUT_POLICY_PRESET" in
+            default-permissive|default-copyleft-ok)
+              POLICY_PATH="${ACTION_DIR}/policies/${INPUT_POLICY_PRESET}.json"
+              ;;
+            *)
+              echo "::error::Unsupported policy-preset '$INPUT_POLICY_PRESET'. Allowed: default-permissive, default-copyleft-ok."
+              exit 4
+              ;;
+          esac
+        fi
+
+        # Optional SBOM generation via pinned Trivy container image (digest-enforced).
+        EFFECTIVE_SBOM="$INPUT_SBOM_PATH"
+        case "$INPUT_SBOM_SOURCE" in
+          existing)
+            ;;
+          trivy-fs)
+            if [[ "$INPUT_TRIVY_IMAGE_REF" != *"@sha256:"* ]]; then
+              echo "::error::trivy-image-ref must be pinned by @sha256 digest."
+              exit 2
+            fi
+            EFFECTIVE_SBOM="${RUN_TMP}/trivy-cyclonedx.json"
+            docker run --rm --network=none \
+              -v "${PWD}:/src:ro" \
+              -v "${RUN_TMP}:/out:rw" \
+              "$INPUT_TRIVY_IMAGE_REF" \
+              fs --format cyclonedx --output /out/trivy-cyclonedx.json /src
+            ;;
+          *)
+            echo "::error::Unsupported sbom-source '$INPUT_SBOM_SOURCE'. Allowed: existing, trivy-fs."
+            exit 2
+            ;;
+        esac
+
+        ARGS=(
+          --sbom "$EFFECTIVE_SBOM"
+          --policy "$POLICY_PATH"
+          --vex-orphan-mode "$INPUT_VEX_ORPHAN_MODE"
+          --summary-out "$SUMMARY_FILE"
+          --json-out "$JSON_FILE"
+        )
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then
+          ARGS+=(--github-output "$GITHUB_OUTPUT")
+        fi
+        if [ -n "$INPUT_VEX_PATH" ]; then
+          ARGS+=(--vex "$INPUT_VEX_PATH")
+        fi
+        if [ -n "$INPUT_SECURITY_TXT_PATH" ]; then
+          ARGS+=(--security-txt "$INPUT_SECURITY_TXT_PATH")
+        fi
+        if [ -n "$INPUT_REFERENCE_TIME" ]; then
+          ARGS+=(--now "$INPUT_REFERENCE_TIME")
+        fi
+        if [ "$INPUT_FAIL_ON_UNLICENSED" = "true" ]; then
+          ARGS+=(--fail-on-unlicensed)
+        fi
+
+        set +e
+        python3 -I "${ACTION_DIR}/scripts/validate_cra_bundle.py" "${ARGS[@]}"
+        RC=$?
+        set -e
+
+        if [ -f "$SUMMARY_FILE" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          cat "$SUMMARY_FILE" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        exit "$RC"

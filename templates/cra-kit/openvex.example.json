@@ -1,0 +1,33 @@
+{
+  "@context": "https://openvex.dev/ns/v0.2.0",
+  "@id": "https://example.org/vex/2026-0001",
+  "author": "Example Security Team",
+  "timestamp": "2026-12-13T12:00:00Z",
+  "version": 1,
+  "statements": [
+    {
+      "vulnerability": {
+        "name": "CVE-2026-00001"
+      },
+      "products": [
+        {
+          "@id": "pkg:pypi/example-app@1.0.0",
+          "identifiers": {
+            "purl": "pkg:pypi/example-app@1.0.0"
+          },
+          "subcomponents": [
+            {
+              "@id": "pkg:pypi/example-lib@2.1.0",
+              "identifiers": {
+                "purl": "pkg:pypi/example-lib@2.1.0"
+              }
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The vulnerable parser module is never imported or invoked."
+    }
+  ]
+}

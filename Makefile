@@ -2,16 +2,16 @@
 
 help:
 	@echo "Targets:"
-	@echo "  make verify  - Run automated action, SBOM/OpenVEX validator, and template tests"
-	@echo "  make lint    - Run workflow, shell, and Python lint checks"
+	@echo "  make verify  - Run lint, mypy --strict, and full CRA/SPDX/OpenVEX/RFC9116 test suite"
+	@echo "  make lint    - Run ruff check and mypy --strict"
 	@echo "  make clean   - Remove temporary test artifacts"
 
-verify:
-	@echo "Phase 1 scaffolding active: specification and implementation plan are ready in spec/v0.1.md and PLAN.md."
-	@test -f spec/v0.1.md && test -f PLAN.md
+verify: lint
+	uv run pytest -v
 
 lint:
-	@echo "Lint checks will be wired in Milestone M1 (actionlint + shellcheck + ruff)."
+	uv run ruff check actions/cra-sbom-vex/scripts tests
+	uv run mypy actions/cra-sbom-vex/scripts tests
 
 clean:
-	rm -rf .pytest_cache .ruff_cache __pycache__
+	rm -rf .pytest_cache .mypy_cache .ruff_cache __pycache__

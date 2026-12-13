@@ -1,0 +1,138 @@
+name: CRA Readiness Reusable Workflow
+
+on:
+  workflow_call:
+    inputs:
+      kit-repository:
+        description: Trusted repository hosting cra-readiness-kit (never the untrusted PR head).
+        required: false
+        default: samouraiworld/cra-readiness-kit
+        type: string
+      kit-ref:
+        description: Immutable 40-character Git commit SHA of cra-readiness-kit to execute.
+        required: true
+        type: string
+      sbom-artifact:
+        description: Optional workflow artifact name containing the build-produced CycloneDX SBOM (preferred over committed SBOMs).
+        required: false
+        default: ""
+        type: string
+      sbom-path:
+        description: Path to CycloneDX 1.5/1.6 JSON SBOM (relative to downloaded artifact when sbom-artifact is set, else relative to caller repo).
+        required: true
+        type: string
+      policy-preset:
+        description: Built-in trusted policy preset (default-permissive or default-copyleft-ok).
+        required: false
+        default: default-permissive
+        type: string
+      vex-path:
+        description: Optional path to OpenVEX v0.2.0 JSON document inside the caller repository.
+        required: false
+        default: ""
+        type: string
+      security-txt-path:
+        description: Optional path to RFC 9116 security.txt file inside the caller repository.
+        required: false
+        default: ""
+        type: string
+      fail-on-unlicensed:
+        description: Fail closed if a library component omits license metadata.
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+jobs:
+  cra-readiness:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Validate trusted kit reference and policy preset
+        env:
+          INPUT_KIT_REF: ${{ inputs.kit-ref }}
+          INPUT_POLICY_PRESET: ${{ inputs.policy-preset }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$INPUT_KIT_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::kit-ref must be an immutable 40-character lowercase hex commit SHA."
+            exit 2
+          fi
+          case "$INPUT_POLICY_PRESET" in
+            default-permissive|default-copyleft-ok) ;;
+            *)
+              echo "::error::Unsupported policy-preset '$INPUT_POLICY_PRESET'."
+              exit 4
+              ;;
+          esac
+
+      - name: Checkout trusted CRA Readiness Kit at pinned commit SHA
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ inputs.kit-repository }}
+          ref: ${{ inputs.kit-ref }}
+          path: .cra-kit-trusted
+          persist-credentials: false
+
+      - name: Checkout caller repository in isolated directory
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: caller-repo
+          persist-credentials: false
+
+      - name: Download trusted build SBOM artifact (when provided)
+        if: ${{ inputs.sbom-artifact != '' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ inputs.sbom-artifact }}
+          path: sbom-artifact-dir
+
+      - name: Run CRA SBOM, SPDX & OpenVEX verification from trusted kit checkout
+        env:
+          INPUT_SBOM_ARTIFACT: ${{ inputs.sbom-artifact }}
+          INPUT_SBOM_PATH: ${{ inputs.sbom-path }}
+          INPUT_POLICY_PRESET: ${{ inputs.policy-preset }}
+          INPUT_VEX_PATH: ${{ inputs.vex-path }}
+          INPUT_SECURITY_TXT_PATH: ${{ inputs.security-txt-path }}
+          INPUT_FAIL_ON_UNLICENSED: ${{ inputs.fail-on-unlicensed }}
+        run: |
+          set -euo pipefail
+          RUN_TMP="$(mktemp -d "${RUNNER_TEMP:-/tmp}/cra-reusable.XXXXXX")"
+          SUMMARY_FILE="${RUN_TMP}/summary.md"
+          JSON_FILE="${RUN_TMP}/report.json"
+
+          if [ -n "$INPUT_SBOM_ARTIFACT" ]; then
+            RESOLVED_SBOM="sbom-artifact-dir/${INPUT_SBOM_PATH}"
+          else
+            RESOLVED_SBOM="caller-repo/${INPUT_SBOM_PATH}"
+          fi
+
+          POLICY_FILE=".cra-kit-trusted/actions/cra-sbom-vex/policies/${INPUT_POLICY_PRESET}.json"
+
+          ARGS=(
+            --sbom "$RESOLVED_SBOM"
+            --policy "$POLICY_FILE"
+            --summary-out "$SUMMARY_FILE"
+            --json-out "$JSON_FILE"
+          )
+          if [ -n "$INPUT_VEX_PATH" ]; then
+            ARGS+=(--vex "caller-repo/${INPUT_VEX_PATH}")
+          fi
+          if [ -n "$INPUT_SECURITY_TXT_PATH" ]; then
+            ARGS+=(--security-txt "caller-repo/${INPUT_SECURITY_TXT_PATH}")
+          fi
+          if [ "$INPUT_FAIL_ON_UNLICENSED" = "true" ]; then
+            ARGS+=(--fail-on-unlicensed)
+          fi
+
+          set +e
+          python3 -I ".cra-kit-trusted/actions/cra-sbom-vex/scripts/validate_cra_bundle.py" "${ARGS[@]}"
+          RC=$?
+          set -e
+
+          if [ -f "$SUMMARY_FILE" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            cat "$SUMMARY_FILE" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$RC"
