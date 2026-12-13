@@ -23,12 +23,14 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install dev dependencies and run verification
+      - name: Install dev dependencies and run verification + formal proofs
         run: |
-          python3 -m pip install --no-cache-dir ruff==0.11.12 mypy==1.15.0 pytest==8.3.5
-          ruff check actions/cra-sbom-vex/scripts tests
-          mypy --strict actions/cra-sbom-vex/scripts tests
+          python3 -m pip install --no-cache-dir ruff==0.11.12 mypy==1.15.0 pytest==8.3.5 hypothesis==6.131.0 "z3-solver>=4.14.0.0"
+          ruff check actions/cra-sbom-vex/scripts tests formal scripts
+          mypy --strict actions/cra-sbom-vex/scripts tests formal scripts
+          python3 formal/verify_policy.py
           pytest -q
+          python3 scripts/mutation_check.py
 
   workflow-security:
     runs-on: ubuntu-24.04

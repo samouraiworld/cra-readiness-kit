@@ -17,6 +17,10 @@ Under the EU Cyber Resilience Act (Regulation (EU) 2024/2847), vulnerability rep
 
 - **[Specification (`spec/v0.1.md`)](./spec/v0.1.md)**: exact composite action interface (`actions/cra-sbom-vex`), reusable workflow contract (`.github/workflows/_cra-readiness.yml`), validation rules, and CRA traceability matrix.
 - **[Implementation Plan (`PLAN.md`)](./PLAN.md)**: milestone plan for the validator scripts, GitHub composite action, reusable workflow, CRA disclosure templates, and local automated `bats` + `pytest` suite.
+- **Formal & Deterministic Verification** (dev/CI only; runtime scripts remain zero-dependency Python stdlib):
+  - **[Z3 SMT proofs (`formal/verify_policy.py`)](./formal/verify_policy.py)**: non-vacuous UNSAT proofs for SPDX deny-overrides-allow & boolean algebra soundness, monotonic SBOM error aggregation, OpenVEX v0.2.0 triage/orphan strictness, and RFC 9116 expiry/URI guards.
+  - **Deterministic property-based tests (`tests/test_properties.py`)**: fixed-seed (`derandomize=True`) Hypothesis tests over the vendored SPDX 3.25.0 catalog, PURL/PEP 503 canonicalization, OpenVEX, RFC 9116, and fail-closed JSON `null` handling.
+  - **Security mutation gate (`scripts/mutation_check.py`)**: isolated baseline + 100% kill-rate verification over 7 critical validation guards.
 
 ## Quickstart
 

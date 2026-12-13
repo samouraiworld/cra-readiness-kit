@@ -9,9 +9,11 @@ dependencies = []
 
 [dependency-groups]
 dev = [
+    "hypothesis>=6.124.0",
     "mypy>=1.14.0",
     "pytest>=8.3.0",
     "ruff>=0.9.0",
+    "z3-solver>=4.14.0.0",
 ]
 
 [tool.ruff]
@@ -22,10 +24,17 @@ line-length = 100
 select = ["E", "F", "I", "UP", "B", "S", "N", "SIM", "RUF"]
 ignore = ["S101"]
 
+[tool.ruff.lint.per-file-ignores]
+"scripts/**" = ["S603"]
+
 [tool.mypy]
 python_version = "3.12"
 strict = true
 warn_unreachable = true
+
+[[tool.mypy.overrides]]
+module = ["z3", "z3.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 pythonpath = ["actions/cra-sbom-vex/scripts"]
