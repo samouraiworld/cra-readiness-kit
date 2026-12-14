@@ -119,17 +119,10 @@ jobs:
 
           _assert_within() {
             local base="$1" target="$2" label="$3"
-            python3 -I - "$base" "$target" "$label" <<'PY'
-import sys
-from pathlib import Path
-base = Path(sys.argv[1]).resolve(strict=True)
-target = Path(sys.argv[2]).resolve(strict=True)
-try:
-    target.relative_to(base)
-except ValueError:
-    print(f"::error::{sys.argv[3]} escapes trusted directory {base}: {target}", file=sys.stderr)
-    sys.exit(2)
-PY
+            python3 -I -c 'import sys; from pathlib import Path; b=Path(sys.argv[1]).resolve(strict=True); t=Path(sys.argv[2]).resolve(strict=True); t.relative_to(b)' "$base" "$target" || {
+              echo "::error::${label} escapes trusted directory ${base}: ${target}" >&2
+              exit 2
+            }
           }
 
           if [ -n "$INPUT_SBOM_ARTIFACT" ]; then
