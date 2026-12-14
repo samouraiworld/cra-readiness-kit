@@ -332,7 +332,7 @@ def generate_cargo_cyclonedx(
 
         dependencies.append({"ref": bom_ref, "dependsOn": sorted(set(dep_refs))})
 
-        if pname == root_name and pver == root_version:
+        if is_local_path and pname == root_name and pver == root_version and not root_seen:
             root_seen = True
             continue
 
@@ -411,11 +411,34 @@ def generate_go_cyclonedx(
     replacements: dict[tuple[str, str | None], tuple[str, str | None]] = {}
     block_mode: str | None = None  # "require" | "replace" | None
 
+    def _split_go_comment(line: str) -> tuple[str, str]:
+        in_quote = False
+        escaped = False
+        for idx in range(len(line)):
+            ch = line[idx]
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and in_quote:
+                escaped = True
+                continue
+            if ch == '"':
+                in_quote = not in_quote
+                continue
+            if not in_quote and ch == "/" and idx + 1 < len(line) and line[idx + 1] == "/":
+                return line[:idx].strip(), line[idx + 2 :].strip()
+        return line.strip(), ""
+
     def _split_go_tokens(text: str) -> list[str]:
         try:
             return shlex.split(text)
         except ValueError:
             return text.split()
+
+    def _unquote_go_token(tok: str) -> str:
+        if len(tok) >= 2 and tok[0] == '"' and tok[-1] == '"':
+            return tok[1:-1]
+        return tok
 
     def _parse_replace_spec(spec: str) -> None:
         if "=>" not in spec:
@@ -434,9 +457,8 @@ def generate_go_cyclonedx(
             replacements[(old_mod, old_ver)] = (r_parts[0], r_parts[1])
 
     for raw_line in go_mod_path.read_text(encoding="utf-8").splitlines():
-        comment = raw_line.split("//", 1)[1].strip() if "//" in raw_line else ""
+        code, comment = _split_go_comment(raw_line)
         has_indirect = comment == "indirect" or comment.startswith("indirect ")
-        code = raw_line.split("//", 1)[0].strip()
         if not code:
             continue
         if block_mode is not None:
@@ -446,7 +468,9 @@ def generate_go_cyclonedx(
             if block_mode == "require":
                 m = _GO_REQUIRE_ENTRY_RE.match(code)
                 if m:
-                    requires.append((m.group(1), m.group(2), has_indirect))
+                    requires.append(
+                        (_unquote_go_token(m.group(1)), _unquote_go_token(m.group(2)), has_indirect)
+                    )
             elif block_mode == "replace":
                 _parse_replace_spec(code)
             continue
@@ -458,11 +482,13 @@ def generate_go_cyclonedx(
             continue
         m_mod = _GO_MODULE_RE.match(code)
         if m_mod:
-            module_path = m_mod.group(1)
+            module_path = _unquote_go_token(m_mod.group(1))
             continue
         m_req = _GO_REQUIRE_SINGLE_RE.match(code)
         if m_req:
-            requires.append((m_req.group(1), m_req.group(2), has_indirect))
+            requires.append(
+                (_unquote_go_token(m_req.group(1)), _unquote_go_token(m_req.group(2)), has_indirect)
+            )
             continue
         m_rep = re.match(r"^replace\s+(.+)$", code)
         if m_rep:

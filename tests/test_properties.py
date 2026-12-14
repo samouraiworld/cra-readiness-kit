@@ -364,7 +364,7 @@ def test_hardened_purl_distinctness_json_dups_rfc9116_and_orphan_mode() -> None:
     )
     assert rep_bad.exit_code() == 6
 
-    # tel: with no digits MUST fail; RFC 3966 local * digits pass
+    # tel: requires digits and RFC 3966 phone-context for local numbers
     rep_tel_bad = ValidationReport()
     validate_security_txt(
         "Contact: tel:---\nExpires: 2027-03-01T00:00:00Z\n",
@@ -373,13 +373,25 @@ def test_hardened_purl_distinctness_json_dups_rfc9116_and_orphan_mode() -> None:
     )
     assert rep_tel_bad.exit_code() == 6
 
-    rep_tel_ok = ValidationReport()
+    rep_tel_no_ctx = ValidationReport()
     validate_security_txt(
         "Contact: tel:*1234\nExpires: 2027-03-01T00:00:00Z\n",
+        now=now,
+        report=rep_tel_no_ctx,
+    )
+    assert rep_tel_no_ctx.exit_code() == 6
+
+    rep_tel_ok = ValidationReport()
+    validate_security_txt(
+        "Contact: tel:*1234;phone-context=example.org\nExpires: 2027-03-01T00:00:00Z\n",
         now=now,
         report=rep_tel_ok,
     )
     assert rep_tel_ok.exit_code() == 0
+
+    # Malformed UTF-8 percent-sequences and lone surrogates in PURL MUST return None
+    assert parse_purl("pkg:generic/bad%FF@1.0") is None
+    assert parse_purl("pkg:generic/surr\ud800@1.0") is None
 
     # Bare email addresses in findings MUST be neutralized in Markdown summary
     from validate_cra_bundle import _sanitize_markdown_text

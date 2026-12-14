@@ -188,8 +188,17 @@ def _parse_rfc3339(ts: str) -> datetime | None:
     return dt.astimezone(UTC) if dt.tzinfo is not None else None
 
 
+def _strict_unquote(text: str) -> str | None:
+    try:
+        return unquote(text, errors="strict")
+    except UnicodeDecodeError:
+        return None
+
+
 def parse_purl(raw_purl: str) -> ParsedPurl | None:
     """Parse and canonicalize a Package URL (PURL) per purl-spec, preserving subpath."""
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in raw_purl):
+        return None
     text = raw_purl.strip()
     if not text or any(ch.isspace() for ch in text):
         return None
@@ -204,7 +213,9 @@ def parse_purl(raw_purl: str) -> ParsedPurl | None:
     if "#" in rest:
         rest, raw_subpath = rest.split("#", 1)
         for seg in raw_subpath.split("/"):
-            decoded = unquote(seg)
+            decoded = _strict_unquote(seg)
+            if decoded is None:
+                return None
             if not decoded or decoded == ".":
                 continue
             if decoded == ".." or "/" in decoded or "\\" in decoded:
@@ -225,7 +236,9 @@ def parse_purl(raw_purl: str) -> ParsedPurl | None:
                 k_low = k.lower()
                 if not _PURL_QUAL_KEY_RE.match(k_low):
                     return None
-                v_dec = unquote(v)
+                v_dec = _strict_unquote(v)
+                if v_dec is None:
+                    return None
                 if v_dec:
                     qualifiers.append((k_low, v_dec))
         qualifiers.sort(key=lambda item: item[0])
@@ -246,11 +259,21 @@ def parse_purl(raw_purl: str) -> ParsedPurl | None:
         if "/" not in raw_ver:
             if not raw_ver:
                 return None
-            version = unquote(raw_ver)
+            ver_dec = _strict_unquote(raw_ver)
+            if ver_dec is None:
+                return None
+            version = ver_dec
             has_version = True
             path_part = before_ver
 
-    path_segments = [unquote(seg) for seg in path_part.split("/") if seg != ""]
+    path_segments: list[str] = []
+    for seg in path_part.split("/"):
+        if seg == "":
+            continue
+        dec_seg = _strict_unquote(seg)
+        if dec_seg is None:
+            return None
+        path_segments.append(dec_seg)
     if not path_segments:
         return None
     name = path_segments[-1]
@@ -1521,9 +1544,15 @@ def _is_valid_contact_uri(uri: str) -> bool:
         local, domain = addr.rsplit("@", 1)
         return bool(local and domain and "." in domain)
     if scheme == "tel":
-        return any(ch.isdigit() for ch in parsed.path) and bool(
-            re.fullmatch(r"\+?[0-9().\-*#]{3,32}", parsed.path)
-        )
+        # RFC 3966 §5.1: global numbers start with '+', local numbers require ';phone-context='.
+        tel_body = f"{parsed.path};{parsed.params}" if parsed.params else parsed.path
+        num_part, *params = tel_body.split(";")
+        if not any(ch.isdigit() for ch in num_part):
+            return False
+        if num_part.startswith("+"):
+            return bool(re.fullmatch(r"\+[0-9().\-]{3,32}", num_part))
+        has_context = any(p.lower().startswith("phone-context=") and len(p) > 14 for p in params)
+        return has_context and bool(re.fullmatch(r"[0-9().\-*#]{3,32}", num_part))
     return False
 
 
