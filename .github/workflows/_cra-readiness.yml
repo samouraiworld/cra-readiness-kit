@@ -117,10 +117,27 @@ jobs:
           SUMMARY_FILE="${RUN_TMP}/summary.md"
           JSON_FILE="${RUN_TMP}/report.json"
 
+          _assert_within() {
+            local base="$1" target="$2" label="$3"
+            python3 -I - "$base" "$target" "$label" <<'PY'
+import sys
+from pathlib import Path
+base = Path(sys.argv[1]).resolve(strict=True)
+target = Path(sys.argv[2]).resolve(strict=True)
+try:
+    target.relative_to(base)
+except ValueError:
+    print(f"::error::{sys.argv[3]} escapes trusted directory {base}: {target}", file=sys.stderr)
+    sys.exit(2)
+PY
+          }
+
           if [ -n "$INPUT_SBOM_ARTIFACT" ]; then
             RESOLVED_SBOM="sbom-artifact-dir/${INPUT_SBOM_PATH}"
+            _assert_within "sbom-artifact-dir" "$RESOLVED_SBOM" "sbom-path"
           else
             RESOLVED_SBOM="caller-repo/${INPUT_SBOM_PATH}"
+            _assert_within "caller-repo" "$RESOLVED_SBOM" "sbom-path"
           fi
 
           POLICY_FILE=".cra-kit-trusted/actions/cra-sbom-vex/policies/${INPUT_POLICY_PRESET}.json"
@@ -132,9 +149,11 @@ jobs:
             --json-out "$JSON_FILE"
           )
           if [ -n "$INPUT_VEX_PATH" ]; then
+            _assert_within "caller-repo" "caller-repo/${INPUT_VEX_PATH}" "vex-path"
             ARGS+=(--vex "caller-repo/${INPUT_VEX_PATH}" --vex-orphan-mode "$INPUT_VEX_ORPHAN_MODE")
           fi
           if [ -n "$INPUT_SECURITY_TXT_PATH" ]; then
+            _assert_within "caller-repo" "caller-repo/${INPUT_SECURITY_TXT_PATH}" "security-txt-path"
             ARGS+=(--security-txt "caller-repo/${INPUT_SECURITY_TXT_PATH}")
           fi
           if [ "$INPUT_FAIL_ON_UNLICENSED" = "true" ]; then

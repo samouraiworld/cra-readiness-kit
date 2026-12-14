@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,11 @@ from ecosystem_sbom import (
     generate_go_cyclonedx,
 )
 from ecosystem_sbom import main as sbom_cli_main
+from spdx_parser import SpdxCatalog
+from validate_cra_bundle import ValidationReport, validate_sbom_and_licenses
 from validate_cra_bundle import main as validate_cli_main
+
+UTC = timezone.utc  # noqa: UP017
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PERMISSIVE_POLICY = REPO_ROOT / "actions" / "cra-sbom-vex" / "policies" / "default-permissive.json"
@@ -213,7 +218,7 @@ def test_ecosystem_sbom_rejects_missing_or_symlinked_lockfiles_and_resolves_work
         with pytest.raises(FileNotFoundError):
             generate_go_cyclonedx(root)
 
-        # Source-distinct Cargo packages get unique CycloneDX 1.6 bom-refs
+        # Source-distinct Cargo packages get unique CycloneDX 1.6 bom-refs AND preserved edges
         dup_dir = root / "dup-cargo"
         dup_dir.mkdir()
         (dup_dir / "Cargo.toml").write_text(
@@ -223,26 +228,60 @@ def test_ecosystem_sbom_rejects_missing_or_symlinked_lockfiles_and_resolves_work
         (dup_dir / "Cargo.lock").write_text(
             'version = 4\n'
             '[[package]]\nname = "app"\nversion = "1.0.0"\n'
+            'dependencies = [\n'
+            '  "dep 1.0.0 (git+https://example.org/dep?branch=main)",\n'
+            '  "local_or_reg 0.2.0",\n'
+            ']\n'
             '[[package]]\nname = "dep"\nversion = "1.0.0"\n'
             'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
             '[[package]]\nname = "dep"\nversion = "1.0.0"\n'
-            'source = "git+https://example.org/dep#1234567"\n',
+            'source = "git+https://example.org/dep?branch=main#1234567890abcdef"\n'
+            '[[package]]\nname = "local_or_reg"\nversion = "0.2.0"\n'
+            '[[package]]\nname = "local_or_reg"\nversion = "0.2.0"\n'
+            'source = "registry+https://github.com/rust-lang/crates.io-index"\n',
             encoding="utf-8",
         )
         dup_sbom = generate_cargo_cyclonedx(dup_dir, timestamp="2026-12-13T12:00:00Z")
-        bom_refs = [c["bom-ref"] for c in dup_sbom["components"]]
-        purls = sorted(c["purl"] for c in dup_sbom["components"])
+        dep_comps = [c for c in dup_sbom["components"] if c["name"] == "dep"]
+        bom_refs = [c["bom-ref"] for c in dep_comps]
+        purls = sorted(c["purl"] for c in dep_comps)
         assert len(bom_refs) == 2 and len(set(bom_refs)) == 2
         assert purls[0] == "pkg:cargo/dep@1.0.0"
         assert purls[1].startswith("pkg:cargo/dep@1.0.0?vcs_url=")
+        # Root dependency edges MUST preserve both Git (revision-stripped) and local-path targets
+        app_deps = next(
+            d["dependsOn"]
+            for d in dup_sbom["dependencies"]
+            if d["ref"] == "pkg:cargo/app@1.0.0"
+        )
+        git_dep_ref = next(c["bom-ref"] for c in dep_comps if "?vcs_url=" in c["purl"])
+        local_dep_comp = next(
+            c
+            for c in dup_sbom["components"]
+            if c["name"] == "local_or_reg" and c["purl"].startswith("pkg:generic/local-cargo/")
+        )
+        assert git_dep_ref in app_deps
+        assert local_dep_comp["bom-ref"] in app_deps
+        # End-to-end validator check: generated SBOM with local path dep passes CRA validator
+        cargo_rep = ValidationReport()
+        validate_sbom_and_licenses(
+            dup_sbom,
+            policy={"allowed_spdx": ["MIT"], "denied_spdx": []},
+            catalog=SpdxCatalog.load_default(),
+            fail_on_unlicensed=False,
+            now=datetime(2026, 12, 13, 12, 0, 0, tzinfo=UTC),
+            report=cargo_rep,
+        )
+        assert cargo_rep.exit_code() == 0, [f.message for f in cargo_rep.findings]
 
-        # Rust char literal '"' before unsafe, Rust 2024 #[unsafe(no_mangle)], and src/target/mod.rs
+        # Rust char literals ('"', '\''), Rust 2024 #[unsafe(no_mangle)], and src/target/mod.rs
         rust_ev = root / "rust-evasion"
         (rust_ev / "src" / "target").mkdir(parents=True)
         (rust_ev / "src" / "lib.rs").write_text(
-            "pub fn quote_trick() -> char {\n"
+            "pub fn quote_trick() -> (char, char) {\n"
+            "    let a = '\\'';\n"
             "    let q = '\"';\n"
-            "    unsafe { core::hint::black_box(q) }\n"
+            "    unsafe { core::hint::black_box((a, q)) }\n"
             "}\n"
             "#[unsafe(no_mangle)]\n"
             "pub extern \"C\" fn exported() {}\n",
@@ -257,7 +296,7 @@ def test_ecosystem_sbom_rejects_missing_or_symlinked_lockfiles_and_resolves_work
         assert ev_audit.unsafe_occurrences == 3
         assert ev_audit.extern_ffi_occurrences == 1
 
-        # Go `) // comment` block termination, remote/local `replace`, and symlinked go.sum refusal
+        # Go `) // comment`, tab/quoted local `replace`, validator parity, symlink refusal
         go_rep = root / "go-rep"
         go_rep.mkdir()
         (go_rep / "go.mod").write_text(
@@ -265,9 +304,11 @@ def test_ecosystem_sbom_rejects_missing_or_symlinked_lockfiles_and_resolves_work
             "require (\n"
             "\texample.org/old v1.0.0 // not indirect\n"
             "\texample.org/localdep v0.5.0 // indirect\n"
+            "\texample.org/spaced v0.1.0\n"
             ") // end require\n"
-            "replace example.org/old => example.org/fork v1.2.0\n"
-            "replace example.org/localdep => ./forks/localdep\n",
+            "replace\texample.org/old => example.org/fork v1.2.0\n"
+            "replace\texample.org/localdep => ./forks/localdep\n"
+            'replace example.org/spaced => "./my local fork/spaced"\n',
             encoding="utf-8",
         )
         rep_sbom = generate_go_cyclonedx(go_rep, timestamp="2026-12-13T12:00:00Z")
@@ -276,11 +317,25 @@ def test_ecosystem_sbom_rejects_missing_or_symlinked_lockfiles_and_resolves_work
         assert {"name": "cra:golang:indirect", "value": "false"} in by_name["example.org/fork"][
             "properties"
         ]
-        # Local replacement MUST NOT emit an upstream registry PURL
-        assert "purl" not in by_name["example.org/localdep"]
+        # Local replacements MUST NOT emit upstream pkg:golang/ PURLs, and MUST pass validator
+        assert by_name["example.org/localdep"]["purl"].startswith("pkg:generic/local-go-replace/")
+        assert by_name["example.org/spaced"]["purl"].startswith("pkg:generic/local-go-replace/")
         assert {"name": "cra:golang:replace-local", "value": "./forks/localdep"} in by_name[
             "example.org/localdep"
         ]["properties"]
+        assert {"name": "cra:golang:replace-local", "value": "./my local fork/spaced"} in by_name[
+            "example.org/spaced"
+        ]["properties"]
+        go_val_rep = ValidationReport()
+        validate_sbom_and_licenses(
+            rep_sbom,
+            policy={"allowed_spdx": ["MIT"], "denied_spdx": []},
+            catalog=SpdxCatalog.load_default(),
+            fail_on_unlicensed=False,
+            now=datetime(2026, 12, 13, 12, 0, 0, tzinfo=UTC),
+            report=go_val_rep,
+        )
+        assert go_val_rep.exit_code() == 0, [f.message for f in go_val_rep.findings]
 
         (go_rep / "go.sum").symlink_to(go_outside)
         with pytest.raises(FileNotFoundError):

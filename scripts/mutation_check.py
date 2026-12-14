@@ -57,8 +57,8 @@ MUTANTS: tuple[SecurityMutant, ...] = (
     SecurityMutant(
         name="purl_parent_traversal_bypass",
         rel_path="scripts/validate_cra_bundle.py",
-        original='if decoded == "..":',
-        mutated='if False and decoded == "..":',
+        original='if decoded == ".." or "/" in decoded or "\\\\" in decoded:',
+        mutated='if False and (decoded == ".." or "/" in decoded or "\\\\" in decoded):',
         target_tests=("tests/test_validate_cra_bundle.py", "tests/test_properties.py"),
     ),
     SecurityMutant(
@@ -99,8 +99,8 @@ MUTANTS: tuple[SecurityMutant, ...] = (
     SecurityMutant(
         name="go_local_replace_upstream_spoof",
         rel_path="scripts/ecosystem_sbom.py",
-        original="if len(r_parts) == 1:",
-        mutated="if False and len(r_parts) == 1:",
+        original="is_local_replace = ver is None",
+        mutated="is_local_replace = False; ver = ver or orig_ver",
         target_tests=("tests/test_ecosystem_sbom.py",),
     ),
     SecurityMutant(

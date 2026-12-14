@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 import re
+import shlex
 import sys
 import tomllib
 from dataclasses import dataclass
@@ -87,7 +88,8 @@ def _strip_rust_comments_and_strings(source: str, *, keep_abi_strings: bool = Fa
             # Distinguish Rust char / byte-char literals ('"', '\'', '\x22') from lifetimes ('a).
             q_pos = i + 1 if ch == "b" else i
             if q_pos + 1 < n and source[q_pos + 1] == "\\":
-                end_c = q_pos + 2
+                # Skip the escaped character at q_pos + 2 (critical for '\'' and '\\').
+                end_c = q_pos + 3
                 while end_c < n and source[end_c] != "'" and (end_c - q_pos) <= 16:
                     end_c += 1
                 if end_c < n and source[end_c] == "'":
@@ -138,11 +140,11 @@ def audit_rust_unsafe_and_ffi(source_dir: Path) -> RustSafetyAudit:
             continue
         if not path.is_file():
             continue
+        if path.name == "build.rs":
+            build_scripts.append(rel.as_posix())
         if path.stat().st_size > _MAX_RS_FILE_BYTES:
             continue
         rs_files += 1
-        if path.name == "build.rs":
-            build_scripts.append(rel.as_posix())
         raw = path.read_text(encoding="utf-8", errors="replace")
         cleaned_ffi = _strip_rust_comments_and_strings(raw, keep_abi_strings=True)
         extern_count += len(_RUST_EXTERN_RE.findall(cleaned_ffi))
@@ -171,6 +173,31 @@ def _cargo_purl(name: str, version: str, source: str | None = None) -> str:
     if source != "registry+https://github.com/rust-lang/crates.io-index":
         return f"{base}?repository_url={quote(source, safe='')}"
     return base
+
+
+def _cargo_local_purl(name: str, version: str) -> str:
+    enc_name = quote(name.lower(), safe="-_.")
+    enc_ver = quote(version, safe="+-_.")
+    return f"pkg:generic/local-cargo/{enc_name}@{enc_ver}"
+
+
+def _golang_local_replace_purl(orig_mod: str, orig_ver: str, local_path: str) -> str:
+    parts = [quote(seg, safe="-_.") for seg in orig_mod.split("/") if seg]
+    return (
+        f"pkg:generic/local-go-replace/{'/'.join(parts)}@{quote(orig_ver, safe='+-_.')}"
+        f"?local_path={quote(local_path, safe='')}"
+    )
+
+
+def _cargo_dep_source_matches(pkg_src: str, dep_src: str) -> bool:
+    if pkg_src == dep_src:
+        return True
+    # Cargo omits the precise #<commit-sha> fragment from dependency refs for git sources.
+    return (
+        pkg_src.startswith("git+")
+        and dep_src.startswith("git+")
+        and pkg_src.split("#", 1)[0] == dep_src.split("#", 1)[0]
+    )
 
 
 def _golang_purl(module_path: str, version: str) -> str:
@@ -282,13 +309,24 @@ def generate_cargo_cyclonedx(
                     continue
                 candidates = by_name.get(dname, [])
                 if dver is not None and dsrc is not None:
-                    matched = [ref for ver, src, ref in candidates if ver == dver and src == dsrc]
+                    matched = [
+                        ref
+                        for ver, src, ref in candidates
+                        if ver == dver and _cargo_dep_source_matches(src, dsrc)
+                    ]
                     if matched:
                         dep_refs.append(matched[0])
                 elif dver is not None:
                     matched = [ref for ver, _src, ref in candidates if ver == dver]
                     if len(matched) == 1:
                         dep_refs.append(matched[0])
+                    elif len(matched) > 1:
+                        # Cargo omits "(source)" on a dependency ref when targeting a local package.
+                        local_matched = [
+                            ref for ver, src, ref in candidates if ver == dver and src == ""
+                        ]
+                        if len(local_matched) == 1:
+                            dep_refs.append(local_matched[0])
                 elif len(candidates) == 1:
                     dep_refs.append(candidates[0][2])
 
@@ -307,6 +345,7 @@ def generate_cargo_cyclonedx(
         if not is_local_path:
             comp["purl"] = _cargo_purl(pname, pver, src_opt)
         else:
+            comp["purl"] = _cargo_local_purl(pname, pver)
             comp["properties"] = [{"name": "cra:cargo:source-kind", "value": "local-path"}]
         checksum = pkg.get("checksum")
         if isinstance(checksum, str) and re.fullmatch(r"[0-9a-fA-F]{64}", checksum):
@@ -372,12 +411,18 @@ def generate_go_cyclonedx(
     replacements: dict[tuple[str, str | None], tuple[str, str | None]] = {}
     block_mode: str | None = None  # "require" | "replace" | None
 
+    def _split_go_tokens(text: str) -> list[str]:
+        try:
+            return shlex.split(text)
+        except ValueError:
+            return text.split()
+
     def _parse_replace_spec(spec: str) -> None:
         if "=>" not in spec:
             return
         lhs, rhs = (part.strip() for part in spec.split("=>", 1))
-        l_parts = lhs.split()
-        r_parts = rhs.split()
+        l_parts = _split_go_tokens(lhs)
+        r_parts = _split_go_tokens(rhs)
         if not l_parts or not r_parts:
             return
         old_mod = l_parts[0]
@@ -419,8 +464,9 @@ def generate_go_cyclonedx(
         if m_req:
             requires.append((m_req.group(1), m_req.group(2), has_indirect))
             continue
-        if code.startswith("replace "):
-            _parse_replace_spec(code[len("replace ") :].strip())
+        m_rep = re.match(r"^replace\s+(.+)$", code)
+        if m_rep:
+            _parse_replace_spec(m_rep.group(1).strip())
 
     if not module_path:
         raise ValueError("go.mod missing required 'module <path>' directive.")
@@ -446,19 +492,21 @@ def generate_go_cyclonedx(
         mod, ver = replacements.get(
             (orig_mod, orig_ver), replacements.get((orig_mod, None), (orig_mod, orig_ver))
         )
-        if ver is None:
-            # Local replace target: do NOT emit upstream registry PURL or upstream go.sum hash.
-            local_ref = f"local-go-replace:{orig_mod}@{orig_ver}"
-            if local_ref in seen_purls:
+        is_local_replace = ver is None
+        if is_local_replace:
+            # Local replace target: emit pkg:generic/local-go-replace (never upstream pkg:golang/).
+            local_purl = _golang_local_replace_purl(orig_mod, orig_ver, mod)
+            if local_purl in seen_purls:
                 continue
-            seen_purls.add(local_ref)
-            root_dep_refs.append(local_ref)
+            seen_purls.add(local_purl)
+            root_dep_refs.append(local_purl)
             components.append(
                 {
                     "type": "library",
-                    "bom-ref": local_ref,
+                    "bom-ref": local_purl,
                     "name": orig_mod,
                     "version": orig_ver,
+                    "purl": local_purl,
                     "properties": [
                         {"name": "cra:golang:indirect", "value": str(indirect).lower()},
                         {"name": "cra:golang:replace-local", "value": mod},
@@ -467,6 +515,7 @@ def generate_go_cyclonedx(
             )
             continue
 
+        assert ver is not None
         purl = _golang_purl(mod, ver)
         if purl in seen_purls:
             continue

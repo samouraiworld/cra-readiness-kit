@@ -200,18 +200,16 @@ def parse_purl(raw_purl: str) -> ParsedPurl | None:
     rest = rest.lstrip("/")
 
     # Split subpath (#) from right-most/first #
-    subpath = ""
+    subpath_segments: list[str] = []
     if "#" in rest:
         rest, raw_subpath = rest.split("#", 1)
-        segments: list[str] = []
         for seg in raw_subpath.split("/"):
             decoded = unquote(seg)
             if not decoded or decoded == ".":
                 continue
-            if decoded == "..":
+            if decoded == ".." or "/" in decoded or "\\" in decoded:
                 return None
-            segments.append(decoded)
-        subpath = "/".join(segments)
+            subpath_segments.append(decoded)
 
     # Split qualifiers (?)
     qualifiers: list[tuple[str, str]] = []
@@ -266,9 +264,7 @@ def parse_purl(raw_purl: str) -> ParsedPurl | None:
 
     encoded_segs = [quote(seg, safe="-_.") for seg in [*namespace_segs, name]]
     base_path = "/".join(encoded_segs)
-    encoded_subpath = (
-        "/".join(quote(seg, safe="-_.") for seg in subpath.split("/")) if subpath else ""
-    )
+    encoded_subpath = "/".join(quote(seg, safe="-_.") for seg in subpath_segments)
     unversioned = f"pkg:{ptype}/{base_path}"
     if encoded_subpath:
         unversioned = f"{unversioned}#{encoded_subpath}"
@@ -1525,7 +1521,9 @@ def _is_valid_contact_uri(uri: str) -> bool:
         local, domain = addr.rsplit("@", 1)
         return bool(local and domain and "." in domain)
     if scheme == "tel":
-        return bool(re.fullmatch(r"\+?[0-9().\-]{3,32}", parsed.path))
+        return any(ch.isdigit() for ch in parsed.path) and bool(
+            re.fullmatch(r"\+?[0-9().\-*#]{3,32}", parsed.path)
+        )
     return False
 
 
@@ -1716,6 +1714,7 @@ _INVISIBLE_CF_RE = re.compile(
     r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\ufff9-\ufffb]"
 )
 _AUTOLINK_RE = re.compile(r"(https?://|www\.)", re.IGNORECASE)
+_EMAIL_AUTOLINK_RE = re.compile(r"([A-Za-z0-9._%+-])@([A-Za-z0-9.-]+\.[A-Za-z]{2,})")
 
 
 def _sanitize_markdown_text(text: str, max_len: int = 240) -> str:
@@ -1725,11 +1724,12 @@ def _sanitize_markdown_text(text: str, max_len: int = 240) -> str:
     if len(single_line) > max_len:
         single_line = single_line[: max_len - 3] + "..."
     escaped = _MD_ESCAPE_RE.sub(r"\\\1", single_line)
-    # Break bare GFM autolinks so untrusted component names cannot render clickable links.
-    return _AUTOLINK_RE.sub(
+    # Break bare GFM autolinks (URLs & email addresses) so untrusted inputs never render links.
+    no_urls = _AUTOLINK_RE.sub(
         lambda m: m.group(0).replace("://", "[:]//").replace("www.", "www[.]"),
         escaped,
     )
+    return _EMAIL_AUTOLINK_RE.sub(r"\1[@]\2", no_urls)
 
 
 def render_markdown_summary(report: ValidationReport) -> str:
@@ -1784,6 +1784,29 @@ def _reject_json_constant(val: str) -> Any:
     raise ValueError(f"Non-standard JSON constant {val!r} is forbidden.")
 
 
+def _has_relative_symlink_component(path: Path) -> bool:
+    """Reject symlinked final target or symlinked intermediate dirs inside relative/cwd paths."""
+    if path.is_symlink():
+        return True
+    if not path.is_absolute():
+        cur = Path(".")
+        for part in path.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return True
+    else:
+        try:
+            rel = path.relative_to(Path.cwd())
+        except ValueError:
+            return False
+        cur = Path.cwd()
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return True
+    return False
+
+
 def _load_json_safe(
     path: Path,
     *,
@@ -1794,7 +1817,7 @@ def _load_json_safe(
     report: ValidationReport,
 ) -> Any | None:
     try:
-        if path.is_symlink() or not path.is_file():
+        if _has_relative_symlink_component(path) or not path.is_file():
             raise OSError("Input must be a regular non-symlink file.")
         st = path.stat()
         if st.st_size > _MAX_INPUT_FILE_BYTES:

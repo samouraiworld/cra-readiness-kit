@@ -315,6 +315,9 @@ def test_hardened_purl_distinctness_json_dups_rfc9116_and_orphan_mode() -> None:
     assert p3.canonical != p4.canonical
     assert parse_purl(p1.canonical) == p1
     assert parse_purl(p3.canonical) == p3
+    # Percent-encoded slash inside a subpath segment MUST be rejected (prevents identity/.. bypass)
+    assert parse_purl("pkg:npm/foo@1.0#a%2Fb") is None
+    assert parse_purl("pkg:npm/foo@1.0#a%2F..%2Fb") is None
 
     # 2. Unsupported orphan_mode MUST raise ValueError (never silently downgrade to warn)
     with pytest.raises(ValueError, match="Unsupported orphan_mode"):
@@ -360,3 +363,27 @@ def test_hardened_purl_distinctness_json_dups_rfc9116_and_orphan_mode() -> None:
         report=rep_bad,
     )
     assert rep_bad.exit_code() == 6
+
+    # tel: with no digits MUST fail; RFC 3966 local * digits pass
+    rep_tel_bad = ValidationReport()
+    validate_security_txt(
+        "Contact: tel:---\nExpires: 2027-03-01T00:00:00Z\n",
+        now=now,
+        report=rep_tel_bad,
+    )
+    assert rep_tel_bad.exit_code() == 6
+
+    rep_tel_ok = ValidationReport()
+    validate_security_txt(
+        "Contact: tel:*1234\nExpires: 2027-03-01T00:00:00Z\n",
+        now=now,
+        report=rep_tel_ok,
+    )
+    assert rep_tel_ok.exit_code() == 0
+
+    # Bare email addresses in findings MUST be neutralized in Markdown summary
+    from validate_cra_bundle import _sanitize_markdown_text
+
+    sanitized = _sanitize_markdown_text("contact evil@attacker.example or https://evil.example")
+    assert "evil[@]attacker.example" in sanitized
+    assert "https[:]//evil.example" in sanitized
